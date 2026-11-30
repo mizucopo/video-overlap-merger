@@ -1,4 +1,4 @@
-_commit: e815e3e
+_commit: 770c2a0
 _src_path: https://github.com/mizucopo/repo-template.git
 author_email: mizu.copo@gmail.com
 author_name: みず
@@ -9,9 +9,14 @@ project_name: video-overlap-merger
 project_version: 0.1.0
 repo_template_policy_ruleset_source: false
 rust_version: stable
+tauri_distribution_licenses: []
+tauri_distribution_smoke: true
 tauri_identifier: dev.mizu.video-overlap-merger
 tauri_package_name: video-overlap-merger
 tauri_product_name: Video Overlap Merger
+tauri_release_commit: main
+tauri_release_targets:
+- aarch64-apple-darwin
 tauri_version: 0.1.0
 use_chrome_extension: false
 use_dependabot_docker_compose: false
@@ -22,7 +27,8 @@ use_gh_actions_cargo_audit: false
 use_gh_actions_codeql: false
 use_gh_actions_native_pr: false
 use_gh_actions_release: false
-use_gh_actions_tauri_build: false
+use_gh_actions_tauri_build: true
+use_gh_actions_tauri_homebrew_notify: false
 use_mit_license: false
 use_python: false
 use_repo_template_policy: true
