@@ -13,12 +13,18 @@
     "windows": [
       {
         "title": "Video Overlap Merger",
-        "width": 900,
-        "height": 640
+        "width": 1440,
+        "height": 950,
+        "minWidth": 820,
+        "minHeight": 620
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; media-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
     }
   },
   "bundle": {

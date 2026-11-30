@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="ja">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,21 +8,198 @@
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
-    <main class="app-shell">
-      <section class="intro">
-        <p class="eyebrow">Tauri Desktop App</p>
-        <h1>Video Overlap Merger</h1>
+    <header class="toolbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span> Video Overlap Merger
+      </div>
+      <form id="search-form" class="search-form">
+        <button id="choose-folders" type="button">フォルダを選択</button>
+        <span id="folder-label" class="folder-label">未選択</span>
+        <label class="threshold" for="minimum">
+          最短重複時間
+          <span class="seconds"
+            ><input id="minimum" type="number" min="0.001" step="any" value="60" required />
+            秒</span
+          >
+        </label>
+        <button id="search" class="primary" type="submit" disabled>検索</button>
+      </form>
+    </header>
+
+    <main>
+      <div class="workspace">
+        <aside class="sidebar" aria-labelledby="candidate-title">
+          <h1 id="candidate-title">重複候補</h1>
+          <div id="groups" class="candidate-list">
+            <p class="muted">検索するフォルダを選択してください。</p>
+          </div>
+        </aside>
+
+        <section class="comparison" aria-labelledby="comparison-title">
+          <div class="panel-heading">
+            <h2 id="comparison-title">比較プレビュー</h2>
+            <span id="comparison-range" class="muted"></span>
+          </div>
+          <div id="comparison-empty" class="comparison-empty">
+            <span class="empty-mark" aria-hidden="true"></span>
+            <p>重複候補を選ぶと、一致区間をここで比較できます。</p>
+          </div>
+          <div id="comparison-detail" hidden>
+            <label class="field">
+              比較する一致区間
+              <select id="pair"></select>
+            </label>
+            <div class="preview-grid">
+              <article class="preview-card">
+                <div id="left-title" class="preview-title"></div>
+                <video
+                  id="left-video"
+                  controls
+                  playsinline
+                  preload="metadata"
+                  aria-label="左の動画"
+                ></video>
+              </article>
+              <article class="preview-card">
+                <div id="right-title" class="preview-title"></div>
+                <video
+                  id="right-video"
+                  controls
+                  playsinline
+                  preload="metadata"
+                  aria-label="右の動画"
+                ></video>
+              </article>
+            </div>
+            <div class="preview-actions">
+              <label for="preview-offset"
+                >区間の先頭から
+                <input id="preview-offset" type="number" min="0" step="any" value="0" /> 秒</label
+              >
+              <button id="compare" type="button">比較プレビューを読み込む</button>
+            </div>
+            <label class="pair-toggle">
+              <input id="include-pair" type="checkbox" checked /> この一致区間を結合に使う
+            </label>
+          </div>
+        </section>
+
+        <aside class="output-settings" aria-labelledby="settings-title">
+          <h2 id="settings-title">出力設定</h2>
+          <fieldset id="settings" disabled>
+            <label class="field">
+              基準動画
+              <select id="basis"></select>
+            </label>
+            <label class="field">
+              保存先
+              <span class="destination" id="destination">基準動画と同じフォルダ</span>
+            </label>
+            <div class="button-row">
+              <button id="choose-destination" type="button">変更</button>
+              <button id="reset-destination" type="button" hidden>既定に戻す</button>
+            </div>
+            <label class="field">
+              ファイル名
+              <input
+                id="filename"
+                type="text"
+                value="merged.mkv"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <div class="assessment" id="assessment" aria-live="polite">
+              「方式を確認」で書き出し方法を判定します。
+            </div>
+            <div class="output-buttons">
+              <button id="assess" type="button">方式を確認</button>
+              <button id="export" class="teal" type="button" disabled>結合して書き出す</button>
+            </div>
+          </fieldset>
+        </aside>
+      </div>
+
+      <section class="timeline-panel" aria-labelledby="timeline-title">
+        <div class="panel-heading">
+          <h2 id="timeline-title">結合タイムライン</h2>
+          <span id="timeline-duration" class="muted"></span>
+        </div>
+        <p id="timeline-empty" class="muted">一致区間と結合後の並びを確認できます。</p>
+        <div id="timeline-detail" hidden>
+          <div id="manual-order" class="order-panel" hidden>
+            <p>順序を一意に決められません。動画を並べ替えて確定してください。</p>
+            <ol id="order-list"></ol>
+            <button id="confirm-order" type="button">この順序で確定</button>
+          </div>
+          <div id="timeline" class="timeline" aria-label="動画と結合結果のタイムライン"></div>
+          <div id="segment-controls" class="segment-controls">
+            <span id="segment-range"></span>
+            <label class="field"
+              >映像のソース
+              <select id="video-source"></select
+            ></label>
+            <label class="field"
+              >音声のソース
+              <select id="audio-source"></select
+            ></label>
+            <span id="audio-note" class="muted"></span>
+          </div>
+        </div>
       </section>
 
-      <form class="greeting-form" id="greeting-form">
-        <label for="greeting-name">Name</label>
-        <div class="input-row">
-          <input id="greeting-name" name="name" autocomplete="name" value="Tauri" />
-          <button type="submit">Greet</button>
+      <section id="completed" class="lower-panel" aria-labelledby="completed-title" hidden>
+        <h2 id="completed-title">書き出し結果</h2>
+        <p id="export-path"></p>
+        <div class="review-controls">
+          <label for="output-offset"
+            >再生開始
+            <input id="output-offset" type="number" min="0" step="any" value="0" /> 秒</label
+          >
+          <button id="load-output" type="button">結果をプレビュー</button>
+          <button id="confirm-output" type="button" disabled>プレビューを確認した</button>
+        </div>
+        <video
+          id="output-video"
+          controls
+          playsinline
+          preload="metadata"
+          aria-label="書き出した動画"
+          hidden
+        ></video>
+        <div id="originals" hidden>
+          <h3>元動画の整理</h3>
+          <ul id="original-list"></ul>
+        </div>
+      </section>
+
+      <details class="lower-panel" id="quarantine">
+        <summary>NAS の退避済み動画</summary>
+        <ul id="quarantine-list">
+          <li class="muted">退避済みの動画はありません。</li>
+        </ul>
+      </details>
+      <footer class="status-bar">
+        <span id="status" role="status">待機中</span>
+        <details id="warnings" hidden>
+          <summary>検索時の警告</summary>
+          <ul id="warning-list"></ul>
+        </details>
+      </footer>
+    </main>
+
+    <dialog id="confirm-dialog" aria-labelledby="dialog-title">
+      <form method="dialog" id="dialog-form">
+        <h2 id="dialog-title"></h2>
+        <p id="dialog-message"></p>
+        <label id="dialog-typed-label" class="field" hidden
+          >確認欄に「完全削除」と入力 <input id="dialog-typed" type="text" autocomplete="off"
+        /></label>
+        <div class="button-row">
+          <button value="cancel" autofocus>キャンセル</button>
+          <button id="dialog-accept" value="confirm">確定</button>
         </div>
       </form>
-
-      <output class="greeting-output" id="greeting-output" for="greeting-name"></output>
-    </main>
+    </dialog>
   </body>
 </html>
