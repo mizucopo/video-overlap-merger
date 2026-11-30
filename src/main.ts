@@ -168,8 +168,7 @@ function updateActions(): void {
   button("resume-search").hidden = !resumable;
   button("resume-search").disabled = unavailable;
   button("cancel-search").hidden = !pending;
-  button("cancel-search").disabled =
-    controlsBlocked || !pending || phase === "pausing" || phase === "cancelling";
+  button("cancel-search").disabled = controlsBlocked || !pending || phase === "cancelling";
   button("compare").disabled = unavailable || !state.group;
   select("pair").disabled = unavailable;
   input("include-pair").disabled = !complete || state.busy;
