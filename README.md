@@ -2,7 +2,17 @@
 
 指定フォルダの動画を比較し、重複区間を一度だけ残しながら、各動画の固有区間を 1 本にまとめる macOS アプリです。
 
-## 起動
+## 配布版を使う
+
+配布版は Apple Silicon 搭載 Mac 向けです。
+
+1. Homebrew で `brew install ffmpeg` を実行し、FFmpeg と ffprobe をインストールします。
+2. GitHub Releases の Assets から `video-overlap-merger-<バージョン>-macos-arm64.zip` をダウンロードします。 [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest)
+3. ZIP を展開して `Video Overlap Merger.app` を開きます。
+
+配布版はアドホック署名です。macOS が初回起動時に確認を求める場合は、Apple の案内を参照してください。 [Mac でアプリを安全に開く](https://support.apple.com/en-us/102445)
+
+## 開発環境での起動
 
 Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg が必要です。Apple Silicon と Intel の Homebrew の標準パス、および `PATH` から `ffmpeg` と `ffprobe` を探します。
 
