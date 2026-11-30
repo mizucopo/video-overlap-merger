@@ -1,14 +1,16 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::archive::QUARANTINE_DIRECTORY;
-use crate::media::{Video, ffmpeg, input_options, probe};
+use crate::archive::{FileIdentity, QUARANTINE_DIRECTORY, network_mount};
+use crate::media::{Video, ffmpeg, input_options, wait_interruptible};
 
 const SAMPLE_RATE: usize = 24;
 const SAMPLE_SECONDS: f64 = 1.0 / SAMPLE_RATE as f64;
@@ -18,8 +20,9 @@ const FRAME_BYTES: usize = 3 * WIDTH * HEIGHT;
 const ANCHOR_BANDS: usize = 8;
 const MAX_BUCKET_SIZE: usize = 512;
 const MAX_ALIGNMENTS: usize = 40;
+const FINGERPRINT_BYTES: usize = 86;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScanResult {
     pub(crate) videos: Vec<Video>,
@@ -27,7 +30,7 @@ pub(crate) struct ScanResult {
     pub(crate) warnings: Vec<String>,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum MatchKind {
     Exact,
@@ -35,7 +38,7 @@ pub(crate) enum MatchKind {
     Partial,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Overlap {
     pub(crate) a: usize,
@@ -46,162 +49,71 @@ pub(crate) struct Overlap {
     pub(crate) kind: MatchKind,
 }
 
-struct Entry {
-    video: Video,
-    identity: usize,
-}
-
-pub(crate) fn scan(folders: Vec<PathBuf>, minimum: f64) -> Result<ScanResult, String> {
-    if !minimum.is_finite() || minimum <= 0.0 {
-        return Err("重複の最短時間には、0 より大きい秒数を指定してください。".into());
-    }
-    if folders.is_empty() {
-        return Err("検索するフォルダを指定してください。".into());
-    }
-    let mut warnings = Vec::new();
-    let paths = video_paths(folders, &mut warnings);
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut samples = Vec::new();
-    let mut size_groups: HashMap<u64, Vec<usize>> = HashMap::new();
-    for path in paths {
-        let id = entries.len();
-        let video = match probe(&path, id) {
-            Ok(video) => video,
-            Err(error) => {
-                warnings.push(format!("{}: {error}", path.display()));
-                continue;
-            }
-        };
-        let size = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) => {
-                warnings.push(format!("{}: {error}", path.display()));
-                continue;
-            }
-        };
-
-        let group = size_groups.entry(size).or_default();
-        let mut identity = samples.len();
-        for &representative in group.iter() {
-            let original = &entries[representative].video;
-            let same = original.identity.verify(&original.path).and_then(|()| {
-                let equal = identical_files(&original.path, &path, size)?;
-                original.identity.verify(&original.path)?;
-                Ok(equal)
-            });
-            match same {
-                Ok(true) => {
-                    identity = entries[representative].identity;
-                    break;
-                }
-                Ok(false) => {}
-                Err(error) => warnings.push(format!(
-                    "{} / {}: {error}",
-                    original.path.display(),
-                    path.display()
-                )),
-            }
-        }
-        let new_frames = (identity == samples.len()).then(|| match read_fingerprints(&video) {
-            Ok(frames) => frames,
-            Err(error) => {
-                warnings.push(format!("{}: {error}", path.display()));
-                Vec::new()
-            }
-        });
-        if let Err(error) = video.identity.verify(&path) {
-            warnings.push(format!("{}: {error}", path.display()));
-            continue;
-        }
-        if let Some(frames) = new_frames {
-            samples.push(FrameIndex::new(frames));
-            group.push(id);
-        }
-        entries.push(Entry { video, identity });
-    }
-
-    let mut matches = Vec::new();
-    for (i, a) in entries.iter().enumerate() {
-        for b in &entries[i + 1..] {
-            if a.identity == b.identity {
-                matches.push(Overlap {
-                    a: a.video.id,
-                    b: b.video.id,
-                    a_start: 0.0,
-                    b_start: 0.0,
-                    duration: a.video.duration.min(b.video.duration),
-                    kind: MatchKind::Exact,
-                });
-                continue;
-            }
-            matches.extend(find_overlaps(
-                &samples[a.identity],
-                &samples[b.identity],
-                (a.video.id, a.video.duration),
-                (b.video.id, b.video.duration),
-                minimum,
-            ));
-        }
-    }
-
-    Ok(ScanResult {
-        videos: entries.into_iter().map(|entry| entry.video).collect(),
-        matches,
-        warnings,
-    })
-}
-
-fn video_paths(folders: Vec<PathBuf>, warnings: &mut Vec<String>) -> BTreeSet<PathBuf> {
+pub(crate) fn inventory(
+    folders: &[PathBuf],
+    warnings: &mut Vec<String>,
+    nested_mounts: &mut BTreeMap<PathBuf, String>,
+    stopped: &impl Fn() -> bool,
+) -> io::Result<BTreeMap<PathBuf, FileIdentity>> {
     let mut pending = Vec::new();
     for folder in folders {
-        let root = fs::symlink_metadata(&folder).and_then(|metadata| {
-            if metadata.is_dir() && !is_quarantine(&folder) {
-                folder.canonicalize()
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "通常のフォルダを選択してください。",
-                ))
-            }
-        });
-        match root {
-            Ok(root) => pending.push(root),
-            Err(error) => warnings.push(format!("{}: {error}", folder.display())),
+        if !fs::symlink_metadata(folder)?.is_dir() || is_quarantine(folder) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("通常のフォルダを選択してください。{}", folder.display()),
+            ));
         }
+        pending.push((folder.canonicalize()?, None));
     }
     let mut visited = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    while let Some(directory) = pending.pop() {
+    let mut files = BTreeMap::new();
+    while let Some((directory, parent_device)) = pending.pop() {
+        check_stopped(stopped)?;
         if !visited.insert(directory.clone()) {
             continue;
         }
-        let result = fs::read_dir(&directory);
-        match result {
-            Ok(children) => {
-                for child in children {
-                    match child.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
-                        Ok((path, kind)) if kind.is_dir() && !is_quarantine(&path) => {
-                            pending.push(path);
-                        }
-                        Ok((path, kind)) if kind.is_file() && is_video(&path) => {
-                            if path.to_str().is_some() {
-                                paths.insert(path);
-                            } else {
-                                warnings.push(format!(
-                                    "{}: UTF-8 で表現できないパスです。",
-                                    path.display()
-                                ));
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => warnings.push(format!("{}: {error}", directory.display())),
-                    }
+        let device = fs::symlink_metadata(&directory)?.dev();
+        if parent_device.is_some_and(|parent| parent != device)
+            && let Some(signature) = network_mount(&directory)?
+        {
+            nested_mounts.insert(directory.clone(), signature);
+        }
+        let children = fs::read_dir(&directory).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
+        })?;
+        for child in children {
+            check_stopped(stopped)?;
+            let child = child?;
+            let kind = child.file_type()?;
+            let path = child.path();
+            if kind.is_dir() && !is_quarantine(&path) {
+                pending.push((path, Some(device)));
+            } else if kind.is_file() && is_video(&path) {
+                if path.to_str().is_none() {
+                    warnings.push(format!(
+                        "{}: UTF-8 で表現できないパスです。",
+                        path.display()
+                    ));
+                    continue;
                 }
+                let identity = FileIdentity::read(&path).map_err(|error| {
+                    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+                })?;
+                files.insert(path, identity);
             }
-            Err(error) => warnings.push(format!("{}: {error}", directory.display())),
         }
     }
-    paths
+    Ok(files)
+}
+
+fn check_stopped(stopped: &impl Fn() -> bool) -> io::Result<()> {
+    if stopped() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "検索を停止しています。",
+        ));
+    }
+    Ok(())
 }
 
 fn is_quarantine(path: &Path) -> bool {
@@ -242,31 +154,29 @@ fn is_video(path: &Path) -> bool {
         })
 }
 
-fn identical_files(a: &Path, b: &Path, mut remaining: u64) -> io::Result<bool> {
-    let mut a = File::open(a)?;
-    let mut b = File::open(b)?;
-    let mut a_buf = [0; 64 * 1024];
-    let mut b_buf = [0; 64 * 1024];
-    while remaining > 0 {
-        let count = remaining.min(a_buf.len() as u64) as usize;
-        a.read_exact(&mut a_buf[..count])?;
-        b.read_exact(&mut b_buf[..count])?;
-        if a_buf[..count] != b_buf[..count] {
-            return Ok(false);
+pub(crate) fn digest(path: &Path, stopped: &impl Fn() -> bool) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 128 * 1024];
+    loop {
+        check_stopped(stopped)?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(digest.finalize().to_vec());
         }
-        remaining -= count as u64;
+        digest.update(&buffer[..count]);
     }
-    // Recheck EOF in case a source grew during the comparison.
-    Ok(a.read(&mut a_buf[..1])? == 0 && b.read(&mut b_buf[..1])? == 0)
 }
 
-fn read_fingerprints(video: &Video) -> Result<Vec<Fingerprint>, String> {
+pub(crate) fn fingerprints(video: &Video, stopped: &impl Fn() -> bool) -> Result<Vec<u8>, String> {
     // Offset timestamps slightly so container rounding does not select different frames at ties.
     let sampling = format!(
         "settb=AVTB,setpts=PTS+2000,fps=fps={SAMPLE_RATE}:start_time=0:round=near,scale={WIDTH}:{HEIGHT}:flags=area,format=rgb24"
     );
     let mut command = ffmpeg();
-    command.args(["-nostdin", "-hide_banner", "-v", "error", "-xerror"]);
+    command
+        .env("LC_ALL", "C")
+        .args(["-nostdin", "-hide_banner", "-v", "error", "-xerror"]);
     let mut child = input_options(&mut command)
         .arg("-i")
         .arg(&video.path)
@@ -283,35 +193,43 @@ fn read_fingerprints(video: &Video) -> Result<Vec<Fingerprint>, String> {
 
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
     let mut stderr = BufReader::new(child.stderr.take().expect("stderr is piped"));
-    let diagnostics = thread::spawn(move || {
-        let mut prefix = Vec::new();
-        let _ = stderr.by_ref().take(4096).read_to_end(&mut prefix);
-        let _ = io::copy(&mut stderr, &mut io::sink());
-        String::from_utf8_lossy(&prefix).trim().to_owned()
+    let (status, result, diagnostics) = thread::scope(|scope| {
+        let output = scope.spawn(move || collect_fingerprints(&mut stdout));
+        let diagnostics = scope.spawn(move || {
+            let mut prefix = Vec::new();
+            let _ = stderr.by_ref().take(4096).read_to_end(&mut prefix);
+            let _ = io::copy(&mut stderr, &mut io::sink());
+            String::from_utf8_lossy(&prefix).trim().to_owned()
+        });
+        let status = wait_interruptible(&mut child, stopped);
+        (
+            status,
+            output.join().expect("fingerprint reader"),
+            diagnostics.join().expect("diagnostic reader"),
+        )
     });
-
-    let result = collect_fingerprints(&mut stdout);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|error| error.to_string());
-    let diagnostics = diagnostics.join().unwrap_or_default();
-    if !status?.success() {
+    if !status.map_err(|error| error.to_string())?.success() {
         return Err(format!("映像を読み取れません: {diagnostics}"));
     }
     result.map_err(|error| error.to_string())
 }
 
-fn collect_fingerprints(mut reader: impl Read) -> io::Result<Vec<Fingerprint>> {
+fn collect_fingerprints(mut reader: impl Read) -> io::Result<Vec<u8>> {
     let mut frame = [0; FRAME_BYTES];
-    let mut frames = Vec::new();
+    let mut bytes = Vec::new();
     loop {
         // Starting the next frame distinguishes a clean end from a short frame.
         if reader.read(&mut frame[..1])? == 0 {
-            return Ok(frames);
+            return Ok(bytes);
         }
         reader.read_exact(&mut frame[1..])?;
-        frames.push(Fingerprint::new(&frame));
+        let frame = Fingerprint::new(&frame);
+        bytes.extend(frame.structure.to_le_bytes());
+        bytes.extend(frame.detail.to_le_bytes());
+        bytes.extend(frame.luma.to_le_bytes());
+        bytes.extend(frame.red_blue.to_le_bytes());
+        bytes.extend(frame.green.to_le_bytes());
+        bytes.extend(frame.cells);
     }
 }
 
@@ -413,12 +331,42 @@ impl Fingerprint {
     }
 }
 
-struct FrameIndex {
+pub(crate) struct FrameIndex {
     frames: Vec<Fingerprint>,
     buckets: HashMap<u32, Vec<usize>>,
 }
 
 impl FrameIndex {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let (chunks, remainder) = bytes.as_chunks::<FINGERPRINT_BYTES>();
+        if !remainder.is_empty() {
+            return Err("保存した解析データを読み取れません。".into());
+        }
+        Ok(Self::new(
+            chunks
+                .iter()
+                .map(|chunk| Fingerprint {
+                    structure: u64::from_le_bytes(chunk[0..8].try_into().expect("fixed width")),
+                    detail: u64::from_le_bytes(chunk[8..16].try_into().expect("fixed width")),
+                    luma: i16::from_le_bytes(chunk[16..18].try_into().expect("fixed width")),
+                    red_blue: i16::from_le_bytes(chunk[18..20].try_into().expect("fixed width")),
+                    green: i16::from_le_bytes(chunk[20..22].try_into().expect("fixed width")),
+                    cells: chunk[22..].try_into().expect("fixed width"),
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.frames.capacity() * std::mem::size_of::<Fingerprint>()
+            + self.buckets.capacity() * std::mem::size_of::<(u32, Vec<usize>)>()
+            + self
+                .buckets
+                .values()
+                .map(|bucket| bucket.capacity() * std::mem::size_of::<usize>())
+                .sum::<usize>()
+    }
+
     fn new(frames: Vec<Fingerprint>) -> Self {
         let mut buckets: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, &frame) in frames.iter().enumerate() {
@@ -437,7 +385,12 @@ impl FrameIndex {
     }
 }
 
-fn alignment_offsets(a: &FrameIndex, b: &FrameIndex, minimum: f64) -> Vec<isize> {
+fn alignment_offsets(
+    a: &FrameIndex,
+    b: &FrameIndex,
+    minimum: f64,
+    stopped: &impl Fn() -> bool,
+) -> Option<Vec<isize>> {
     let mut votes = HashMap::new();
     let mut visited = vec![usize::MAX; b.frames.len()];
     let sample_count = a.frames.len().min(b.frames.len());
@@ -445,6 +398,9 @@ fn alignment_offsets(a: &FrameIndex, b: &FrameIndex, minimum: f64) -> Vec<isize>
         .clamp(1, SAMPLE_RATE)
         .min((sample_count / 3).max(1));
     for (i, &anchor) in a.frames.iter().enumerate().step_by(stride) {
+        if stopped() {
+            return None;
+        }
         if !anchor.informative() {
             continue;
         }
@@ -486,7 +442,7 @@ fn alignment_offsets(a: &FrameIndex, b: &FrameIndex, minimum: f64) -> Vec<isize>
     );
     offsets.sort_unstable();
     offsets.dedup();
-    offsets
+    Some(offsets)
 }
 
 #[derive(Default)]
@@ -503,18 +459,19 @@ struct Candidate {
     mean_distance: f64,
 }
 
-fn find_overlaps(
+pub(crate) fn find_overlaps(
     a: &FrameIndex,
     b: &FrameIndex,
     a_video: (usize, f64),
     b_video: (usize, f64),
     minimum: f64,
-) -> Vec<Overlap> {
+    stopped: &impl Fn() -> bool,
+) -> Option<Vec<Overlap>> {
     if a.frames.is_empty() || b.frames.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut candidates = Vec::new();
-    for offset in alignment_offsets(a, b, minimum) {
+    for offset in alignment_offsets(a, b, minimum, stopped)? {
         let first = (-offset).max(0) as usize;
         let stop = a
             .frames
@@ -522,6 +479,9 @@ fn find_overlaps(
             .min((b.frames.len() as isize - offset).max(0) as usize);
         let mut run = Run::default();
         for i in first..stop {
+            if i % 1024 == 0 && stopped() {
+                return None;
+            }
             let j = (i as isize + offset) as usize;
             let x = &a.frames[i];
             let y = &b.frames[j];
@@ -551,6 +511,9 @@ fn find_overlaps(
     });
     let mut overlaps: Vec<Overlap> = Vec::new();
     for candidate in candidates {
+        if stopped() {
+            return None;
+        }
         let overlap = candidate.overlap;
         if !overlaps
             .iter()
@@ -559,7 +522,7 @@ fn find_overlaps(
             overlaps.push(overlap);
         }
     }
-    overlaps
+    Some(overlaps)
 }
 
 fn sample_distance(a: &[Fingerprint], b: &[Fingerprint], i: usize, j: usize) -> Option<u32> {
@@ -678,12 +641,16 @@ mod tests {
             frame.luma += 8;
         }
         let b = FrameIndex::new(transformed);
-        let found = find_overlaps(&a, &b, (0, 7.0), (1, 6.0), 3.0);
+        let found = find_overlaps(&a, &b, (0, 7.0), (1, 6.0), 3.0, &|| false).unwrap();
         assert_eq!(found.len(), 1);
         assert!(matches!(found[0].kind, MatchKind::Partial));
         assert_eq!((found[0].a_start, found[0].b_start), (4.0, 0.0));
         assert_eq!(found[0].duration, 3.0);
-        assert!(find_overlaps(&a, &b, (0, 7.0), (1, 6.0), 3.01).is_empty());
+        assert!(
+            find_overlaps(&a, &b, (0, 7.0), (1, 6.0), 3.01, &|| false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -692,10 +659,10 @@ mod tests {
         let start = 4 * SAMPLE_RATE + SAMPLE_RATE / 4;
         let short = FrameIndex::new(frames[start..start + SAMPLE_RATE].to_vec());
         let long = FrameIndex::new(frames);
-        let equal = find_overlaps(&short, &short, (0, 1.0), (1, 1.0), 60.0);
+        let equal = find_overlaps(&short, &short, (0, 1.0), (1, 1.0), 60.0, &|| false).unwrap();
         assert_eq!(equal.len(), 1);
         assert!(matches!(equal[0].kind, MatchKind::Exact));
-        let contained = find_overlaps(&short, &long, (0, 1.0), (1, 10.0), 60.0);
+        let contained = find_overlaps(&short, &long, (0, 1.0), (1, 10.0), 60.0, &|| false).unwrap();
         assert_eq!(contained.len(), 1);
         assert!(matches!(contained[0].kind, MatchKind::Contained));
         assert_eq!((contained[0].a_start, contained[0].b_start), (0.0, 4.25));
@@ -722,25 +689,39 @@ mod tests {
 
         let mut warnings = Vec::new();
         assert_eq!(
-            video_paths(vec![chosen, nested], &mut warnings),
-            BTreeSet::from([wanted.canonicalize().unwrap()]),
+            inventory(
+                &[chosen, nested],
+                &mut warnings,
+                &mut BTreeMap::new(),
+                &|| false
+            )
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+            vec![wanted.canonicalize().unwrap()],
         );
         assert!(warnings.is_empty());
     }
 
     #[test]
-    fn identical_files_checks_all_bytes_even_when_size_is_the_same() {
+    fn digest_checks_all_bytes_even_when_size_is_the_same() {
         let fixture = tempfile::tempdir().unwrap();
         let a = fixture.path().join("a.mov");
         let b = fixture.path().join("b.mov");
         let size = 65_543;
         fs::write(&a, vec![0; size]).unwrap();
         fs::copy(&a, &b).unwrap();
-        assert!(identical_files(&a, &b, size as u64).unwrap());
+        assert_eq!(
+            digest(&a, &|| false).unwrap(),
+            digest(&b, &|| false).unwrap()
+        );
         let mut bytes = vec![0; size];
         bytes[size - 1] = 1;
         fs::write(&b, &bytes).unwrap();
-        assert!(!identical_files(&a, &b, size as u64).unwrap());
+        assert_ne!(
+            digest(&a, &|| false).unwrap(),
+            digest(&b, &|| false).unwrap()
+        );
     }
 
     #[test]
@@ -809,7 +790,7 @@ mod tests {
             &b,
         );
 
-        let found = scan(vec![search], 2.8).unwrap();
+        let found = crate::search::test_scan(fixture.path(), &search, 2.8);
         assert!(found.warnings.is_empty(), "{:?}", found.warnings);
         assert_eq!(found.matches.len(), 1);
         let overlap = &found.matches[0];

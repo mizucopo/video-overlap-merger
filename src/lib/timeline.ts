@@ -69,25 +69,28 @@ export function groupsOf({ videos, matches }: ScanResult): Group[] {
     }
   }
   const groups: Group[] = [];
-  const seen = new Set<number>();
-  for (const video of videos) {
-    if (seen.has(video.id) || !edges.has(video.id)) {
+  const groupByVideo = new Map<number, Group>();
+  // Map iteration starts each connected group at its earliest discovered overlap.
+  for (const first of edges.keys()) {
+    if (groupByVideo.has(first)) {
       continue;
     }
-    const members = new Set([video.id]);
+    const group: Group = { videos: [], pairs: [] };
+    const members = new Set([first]);
     const pairs = new Set<CandidatePair>();
     for (const id of members) {
-      seen.add(id);
+      groupByVideo.set(id, group);
       for (const pair of edges.get(id) ?? []) {
         members.add(pair.a);
         members.add(pair.b);
         pairs.add(pair);
       }
     }
-    groups.push({
-      videos: videos.filter(({ id }) => members.has(id)),
-      pairs: [...pairs].sort((a, b) => b.duration - a.duration),
-    });
+    group.pairs = [...pairs].sort((a, b) => a.index - b.index);
+    groups.push(group);
+  }
+  for (const video of videos) {
+    groupByVideo.get(video.id)?.videos.push(video);
   }
   return groups;
 }
