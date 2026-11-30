@@ -1,6 +1,8 @@
 use std::{
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    thread,
     time::Duration,
 };
 
@@ -8,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::FileIdentity;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Video {
     pub(crate) id: usize,
@@ -22,7 +24,6 @@ pub(crate) struct Video {
     pub(crate) has_audio: bool,
     pub(crate) video_index: usize,
     pub(crate) audio_index: Option<usize>,
-    #[serde(skip)]
     pub(crate) identity: FileIdentity,
 }
 
@@ -126,14 +127,81 @@ fn frame_rate(value: &str) -> Option<f64> {
     (fps.is_finite() && fps > 0.0).then_some(fps)
 }
 
+pub(crate) fn wait_interruptible(
+    child: &mut Child,
+    stopped: &impl Fn() -> bool,
+) -> io::Result<ExitStatus> {
+    let result = loop {
+        if stopped() {
+            break Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "検索を停止しています。",
+            ));
+        }
+        match child.try_wait() {
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            result => break result.map(|status| status.expect("child exited")),
+        }
+    };
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn interruptible_output(command: &mut Command, stopped: &impl Fn() -> bool) -> io::Result<Output> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let status = wait_interruptible(&mut child, stopped)?;
+        let stdout = reader.join().expect("probe reader")?;
+        let stderr = errors.join().expect("probe diagnostics")?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
 pub(crate) fn probe(path: &Path, id: usize) -> Result<Video, String> {
+    probe_with(path, id, Command::output)
+}
+
+pub(crate) fn probe_for_search(path: &Path, stopped: &impl Fn() -> bool) -> Result<Video, String> {
+    probe_with(path, 0, |command| {
+        interruptible_output(command.env("LC_ALL", "C"), stopped)
+    })
+}
+
+fn probe_with(
+    path: &Path,
+    id: usize,
+    get_output: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> Result<Video, String> {
     let identity = FileIdentity::read(path).map_err(|error| error.to_string())?;
     let mut command = ffprobe();
-    let output = input_options(command.args(["-v", "error"]))
-        .args(["-show_format", "-show_streams", "-of", "json", "-i"])
-        .arg(path)
-        .output()
-        .map_err(|error| format!("ffprobe を起動できません: {error}"))?;
+    let output = get_output(
+        input_options(command.args(["-v", "error"]))
+            .args(["-show_format", "-show_streams", "-of", "json", "-i"])
+            .arg(path),
+    )
+    .map_err(|error| format!("ffprobe を起動できません: {error}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }

@@ -5,6 +5,7 @@ import {
   hasMissingAudioChoice,
   range,
   type Plan,
+  type ScanResult,
   type Video,
 } from "../../src/lib/timeline.js";
 
@@ -33,6 +34,28 @@ describe("timeline", () => {
       [3, 4],
     ]);
     expect(groups.map(({ pairs }) => pairs.length)).toEqual([2, 1]);
+  });
+
+  it("keeps groups and their pairs in discovery order when a later match joins two groups", () => {
+    const result: ScanResult = {
+      videos: [0, 1, 2, 3, 4, 5].map(video),
+      matches: [
+        { a: 4, b: 5, aStart: 15, bStart: 0, duration: 40, kind: "partial" },
+        { a: 0, b: 1, aStart: 0, bStart: 0, duration: 90, kind: "exact" },
+        { a: 2, b: 3, aStart: 0, bStart: 0, duration: 90, kind: "exact" },
+      ],
+      warnings: [],
+    };
+    expect(groupsOf(result).map(({ pairs }) => pairs.map(({ index }) => index))).toEqual([
+      [0],
+      [1],
+      [2],
+    ]);
+    result.matches.push({ a: 1, b: 5, aStart: 0, bStart: 0, duration: 90, kind: "exact" });
+    expect(groupsOf(result).map(({ pairs }) => pairs.map(({ index }) => index))).toEqual([
+      [0, 1, 3],
+      [2],
+    ]);
   });
 
   it("requires every ambiguous audio selection, including the first source", () => {

@@ -23,6 +23,22 @@ type Organization =
   | { kind: "trashed" }
   | { kind: "quarantined"; item: QuarantineItem }
   | { kind: "quarantineAvailable"; reason: string };
+type SearchPhase =
+  "idle" | "running" | "pausing" | "paused" | "waiting" | "failed" | "cancelling" | "complete";
+type SearchStage = "walking" | "analyzing" | "comparing";
+type SearchSnapshot = {
+  revision: number;
+  phase: SearchPhase;
+  stage: SearchStage;
+  done: number;
+  total: number;
+  folders: string[];
+  minimum: number | null;
+  completedAt: number | null;
+  message: string | null;
+  result: ScanResult;
+};
+type SearchCommand = "search_start" | "search_pause" | "search_resume" | "search_cancel";
 
 function required<T extends Element>(id: string, constructor: ElementConstructor<T>): T {
   const element = document.getElementById(id);
@@ -47,6 +63,23 @@ const matchLabels: Record<Overlap["kind"], string> = {
   contained: "全編を含む",
   partial: "部分重複",
 };
+const phaseLabels: Record<SearchPhase, string> = {
+  idle: "待機中",
+  running: "検索中",
+  pausing: "一時停止中…",
+  paused: "一時停止中",
+  waiting: "フォルダの接続待ち",
+  failed: "検索エラー",
+  cancelling: "中止しています…",
+  complete: "検索完了",
+};
+const stageLabels: Record<SearchStage, string> = {
+  walking: "フォルダ走査",
+  analyzing: "動画解析",
+  comparing: "重複比較",
+};
+const countFormat = new Intl.NumberFormat("ja-JP");
+const dateFormat = new Intl.DateTimeFormat("ja-JP", { dateStyle: "short", timeStyle: "short" });
 const trackColors = ["#4c99fa", "#f6b44e", "#a97bf5", "#52cba6", "#e881a4", "#73bdff"];
 const choices = new Map<number, Choice>();
 const excludedPairs = new Set<number>();
@@ -66,9 +99,27 @@ const state = {
   outputPlayed: false,
   busy: false,
 };
+let searchSnapshot: SearchSnapshot | null = null;
+let searchCommandRunning = false;
+let searchUnavailable = false;
+let searchRead = Promise.resolve();
+let prepareWhenReady = false;
+
+function isPending(phase: SearchPhase | undefined): boolean {
+  return phase !== undefined && phase !== "idle" && phase !== "complete";
+}
+
+function searchControlsBlocked(): boolean {
+  return searchSnapshot === null || searchUnavailable || searchCommandRunning;
+}
+
+function searchIsComplete(): boolean {
+  return searchSnapshot?.phase === "complete" && !searchControlsBlocked();
+}
 
 function status(message: string, error = false): void {
   const element = html("status");
+  element.hidden = !message;
   element.textContent = message;
   element.parentElement?.toggleAttribute("data-error", error);
 }
@@ -78,7 +129,7 @@ function errorMessage(error: unknown): string {
 }
 
 async function run(message: string, action: () => Promise<void>): Promise<void> {
-  if (state.busy) {
+  if (state.busy || searchCommandRunning) {
     return;
   }
   state.busy = true;
@@ -91,22 +142,49 @@ async function run(message: string, action: () => Promise<void>): Promise<void> 
   } finally {
     state.busy = false;
     updateActions();
+    prepareCompletedSelection();
   }
 }
 
 function updateActions(): void {
+  const phase = searchSnapshot?.phase;
+  const pending = isPending(phase);
+  const complete = searchIsComplete();
+  const controlsBlocked = searchControlsBlocked();
+  const unavailable = controlsBlocked || state.busy;
+  const resumable = phase === "paused" || phase === "waiting" || phase === "failed";
   const missingAudio = state.plan ? hasMissingAudioChoice(state.plan, choices) : false;
-  const ready = state.plan !== null && !state.plan.ambiguous && !state.busy && !missingAudio;
-  button("choose-folders").disabled = state.busy;
-  button("search").disabled = state.busy || !state.folders.length;
-  button("compare").disabled = state.busy || !state.group;
-  select("pair").disabled = state.busy;
-  input("include-pair").disabled = state.busy;
-  required("settings", HTMLFieldSetElement).disabled = !state.group || state.busy;
+  const ready =
+    complete && state.plan !== null && !state.plan.ambiguous && !state.busy && !missingAudio;
+  button("choose-folders").disabled = unavailable || pending;
+  input("minimum").disabled = unavailable || pending;
+  button("search").hidden = phase === "complete";
+  button("search").textContent = pending ? phaseLabels[phase ?? "idle"] : "検索";
+  button("search").disabled = unavailable || pending || !state.folders.length;
+  button("repeat-search").hidden = phase !== "complete";
+  button("repeat-search").disabled = unavailable || !state.folders.length;
+  button("pause-search").hidden = phase !== "running" && phase !== "pausing";
+  button("pause-search").disabled = controlsBlocked || phase !== "running";
+  button("resume-search").hidden = !resumable;
+  button("resume-search").disabled = unavailable;
+  button("cancel-search").hidden = !pending;
+  button("cancel-search").disabled = controlsBlocked || !pending || phase === "cancelling";
+  button("compare").disabled = unavailable || !state.group;
+  select("pair").disabled = unavailable;
+  input("include-pair").disabled = !complete || state.busy;
+  button("confirm-order").disabled = !complete || state.busy;
+  required("settings", HTMLFieldSetElement).disabled = !complete || !state.group || state.busy;
   button("assess").disabled = !ready;
   button("export").disabled = !ready || !state.assessment || state.assessment.mode === "hold";
-  button("load-output").disabled = state.busy || !state.completed;
-  button("confirm-output").disabled = state.busy || state.confirmed || !state.outputPlayed;
+  button("load-output").disabled = state.busy || searchCommandRunning || !state.completed;
+  button("confirm-output").disabled =
+    !complete || state.busy || state.confirmed || !state.outputPlayed;
+  for (const action of document.querySelectorAll<HTMLButtonElement>("#original-list button")) {
+    action.disabled = !complete || state.busy;
+  }
+  for (const action of document.querySelectorAll<HTMLButtonElement>("#quarantine-list button")) {
+    action.disabled = unavailable || pending || action.hasAttribute("data-unavailable");
+  }
 }
 
 function videoFor(id: number): Video {
@@ -121,15 +199,49 @@ function addOption(element: HTMLSelectElement, value: number, label: string): vo
   element.add(new Option(label, String(value)));
 }
 
-function renderGroups(scanned = true): void {
+function pairKey(pair: Overlap | undefined): string | undefined {
+  return pair && `${pair.a},${pair.b},${pair.aStart},${pair.bStart},${pair.duration},${pair.kind}`;
+}
+
+function samePair(left: Overlap, right: Overlap | undefined): boolean {
+  return (
+    right !== undefined &&
+    left.a === right.a &&
+    left.b === right.b &&
+    left.aStart === right.aStart &&
+    left.bStart === right.bStart &&
+    left.duration === right.duration &&
+    left.kind === right.kind
+  );
+}
+
+function renderGroups(): void {
   const list = html("groups");
+  const focused = document.activeElement;
+  const focusKey =
+    focused instanceof HTMLButtonElement && list.contains(focused)
+      ? focused.dataset.firstPair
+      : undefined;
+  const phase = searchSnapshot?.phase;
+  const pending = isPending(phase);
+  html("partial-results").hidden = !pending;
+  html("timeline-empty").textContent = pending
+    ? "結合と元動画の整理は検索完了後にできます。"
+    : "一致区間と結合後の並びを確認できます。";
+  html("candidate-title").textContent =
+    phase && phase !== "idle"
+      ? `重複候補 ${countFormat.format(state.groups.length)} 組`
+      : "重複候補";
   list.replaceChildren();
   if (!state.groups.length) {
     const paragraph = document.createElement("p");
     paragraph.className = "muted";
-    paragraph.textContent = scanned
-      ? "重複候補が見つかりませんでした。"
-      : "検索するフォルダを選択してください。";
+    paragraph.textContent =
+      phase === "complete"
+        ? "重複候補が見つかりませんでした。"
+        : pending
+          ? "見つかった候補をここに表示します。"
+          : "検索するフォルダを選択してください。";
     list.append(paragraph);
     return;
   }
@@ -137,6 +249,7 @@ function renderGroups(scanned = true): void {
     const item = document.createElement("button");
     item.type = "button";
     item.className = "group-button";
+    item.dataset.firstPair = pairKey(group.pairs[0]);
     item.setAttribute("aria-pressed", String(group === state.group));
     const title = document.createElement("span");
     title.textContent = `${group.videos.length} 本の動画 · ${group.pairs.length} 件`;
@@ -144,11 +257,11 @@ function renderGroups(scanned = true): void {
     names.textContent = group.videos.map(({ name }) => name).join(" / ");
     item.title = names.textContent;
     item.append(title, names);
-    item.addEventListener(
-      "click",
-      () => void run("結合タイムラインを計算中…", () => chooseGroup(group)),
-    );
+    item.addEventListener("click", () => chooseGroup(group));
     list.append(item);
+    if (focusKey !== undefined && group.pairs.some((pair) => pairKey(pair) === focusKey)) {
+      item.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -163,16 +276,190 @@ function renderWarnings(warnings: string[]): void {
   );
 }
 
+function setFolders(folders: string[]): void {
+  state.folders = folders;
+  const label = html("folder-label");
+  label.textContent = folders.join(" · ") || "未選択";
+  label.title = label.textContent;
+}
+
+function renderSearch(snapshot: SearchSnapshot): void {
+  const { phase, stage, done, total, completedAt, message } = snapshot;
+  const pending = isPending(phase);
+  const panel = html("search-status");
+  panel.hidden = phase === "idle";
+  panel.dataset.phase = phase;
+  const label = html("search-phase");
+  if (label.textContent !== phaseLabels[phase]) {
+    label.textContent = phaseLabels[phase];
+  }
+  const finished = phase === "complete";
+  const stageLabel = html("search-stage");
+  const stageText = finished
+    ? `重複候補 ${countFormat.format(state.groups.length)} 組`
+    : stage === "walking" && phase === "running"
+      ? "フォルダ走査 · 動画を探しています"
+      : stageLabels[stage];
+  if (stageLabel.textContent !== stageText) {
+    stageLabel.textContent = stageText;
+  }
+  const measured = pending && stage !== "walking";
+  html("search-count").textContent = measured
+    ? `${countFormat.format(done)} / ${countFormat.format(total)} ${stage === "analyzing" ? "本" : "組"}`
+    : "";
+  const progress = required("search-progress", HTMLProgressElement);
+  progress.hidden = !measured && !(phase === "running" && stage === "walking");
+  if (measured) {
+    progress.max = Math.max(total, 1);
+    progress.value = done;
+  } else {
+    progress.removeAttribute("value");
+  }
+  const detail = html("search-message");
+  detail.textContent =
+    finished && completedAt !== null
+      ? `最終検索日時 ${dateFormat.format(completedAt * 1000)}`
+      : (message ?? "");
+  detail.hidden = !detail.textContent;
+}
+
+function applySearch(snapshot: SearchSnapshot, restart: boolean): void {
+  const previous = searchSnapshot;
+  const wasPending = isPending(previous?.phase);
+  const pending = isPending(snapshot.phase);
+  searchSnapshot = snapshot;
+  if (!previous || wasPending || pending || restart) {
+    setFolders(snapshot.folders);
+    if (snapshot.minimum !== null) {
+      input("minimum").value = String(snapshot.minimum);
+    }
+  }
+  const oldMatches = previous?.result.matches;
+  const matches = snapshot.result.matches;
+  const matchesChanged =
+    oldMatches?.length !== matches.length ||
+    matches.some((match, index) => !samePair(match, oldMatches[index]));
+  const resetSelection = restart || (pending && !wasPending);
+  const oldWarnings = previous?.result.warnings;
+  const warnings = snapshot.result.warnings;
+  if (
+    oldWarnings?.length !== warnings.length ||
+    warnings.some((value, index) => value !== oldWarnings[index])
+  ) {
+    renderWarnings(warnings);
+  }
+  const resultChanged = resetSelection || matchesChanged;
+  if (resultChanged) {
+    const selectedPair = resetSelection ? undefined : state.group?.pairs[state.pair];
+    const firstPair = resetSelection ? undefined : state.group?.pairs[0];
+    state.groups = groupsOf(snapshot.result);
+    const groupOf = (match: Overlap | undefined): Group | null =>
+      match
+        ? (state.groups.find(({ pairs }) => pairs.some((pair) => samePair(pair, match))) ?? null)
+        : null;
+    state.group = groupOf(selectedPair) ?? groupOf(firstPair);
+    const pairIndex = state.group?.pairs.findIndex((pair) => samePair(pair, selectedPair)) ?? -1;
+    renderComparison(Math.max(pairIndex, 0), pairIndex >= 0);
+  }
+  if (resultChanged || previous?.phase !== snapshot.phase) {
+    renderGroups();
+  }
+  if (
+    resetSelection ||
+    (snapshot.phase === "complete" && (previous?.phase !== "complete" || resultChanged))
+  ) {
+    resetPlan();
+    prepareWhenReady = snapshot.phase === "complete" && state.group !== null;
+  }
+  if (!previous) {
+    status(snapshot.phase === "idle" ? phaseLabels.idle : "");
+  }
+  renderSearch(snapshot);
+  updateActions();
+  prepareCompletedSelection();
+}
+
+function refreshSearch(restart = false): Promise<void> {
+  searchRead = searchRead
+    .then(async () => {
+      const snapshot = await invoke<SearchSnapshot | null>("search_state", {
+        since: restart ? null : (searchSnapshot?.revision ?? null),
+      });
+      const wasUnavailable = searchUnavailable;
+      searchUnavailable = false;
+      if (wasUnavailable) {
+        status("");
+      }
+      if (snapshot) {
+        applySearch(snapshot, restart);
+      } else if (wasUnavailable) {
+        updateActions();
+        prepareCompletedSelection();
+      }
+    })
+    .catch((error: unknown) => {
+      if (searchUnavailable) {
+        return;
+      }
+      searchUnavailable = true;
+      status(`検索状況を取得できませんでした。${errorMessage(error)}`, true);
+      updateActions();
+    });
+  return searchRead;
+}
+
+async function pollSearch(): Promise<void> {
+  await refreshSearch();
+  window.setTimeout(() => void pollSearch(), isPending(searchSnapshot?.phase) ? 350 : 1200);
+}
+
+async function controlSearch(command: SearchCommand, args?: { minimum: number }): Promise<void> {
+  const cancelling = command === "search_cancel";
+  const stopping = cancelling || command === "search_pause";
+  if (
+    searchControlsBlocked() ||
+    (state.busy && !stopping) ||
+    (cancelling && required("confirm-dialog", HTMLDialogElement).open)
+  ) {
+    return;
+  }
+  searchCommandRunning = true;
+  updateActions();
+  try {
+    if (
+      cancelling &&
+      !(await confirm(
+        "検索を中止する",
+        "今回の検索の途中結果を破棄します。前回完了した検索結果は保持します。",
+        "検索を中止",
+      ))
+    ) {
+      return;
+    }
+    await invoke(command, args);
+    status("");
+    await refreshSearch(command === "search_start");
+  } catch (error) {
+    status(errorMessage(error), true);
+  } finally {
+    searchCommandRunning = false;
+    updateActions();
+    prepareCompletedSelection();
+  }
+}
+
 function unload(element: HTMLVideoElement): void {
   element.removeAttribute("src");
   element.load();
 }
 
-function setPair(index: number): void {
+function setPair(index: number, keepPlayback = false): void {
   state.pair = index;
-  input("preview-offset").value = "0";
-  unload(player("left-video"));
-  unload(player("right-video"));
+  if (!keepPlayback) {
+    input("preview-offset").value = "0";
+    unload(player("left-video"));
+    unload(player("right-video"));
+  }
   const pair = state.group?.pairs[index];
   if (!pair) {
     return;
@@ -186,7 +473,7 @@ function setPair(index: number): void {
   html("comparison-range").textContent = `${matchLabels[pair.kind]} · ${time(pair.duration)}`;
 }
 
-function renderComparison(): void {
+function renderComparison(index = 0, keepPlayback = false): void {
   html("comparison-detail").hidden = !state.group;
   html("comparison-empty").hidden = Boolean(state.group);
   const pairs = select("pair");
@@ -199,7 +486,7 @@ function renderComparison(): void {
     );
   });
   html("comparison-range").textContent = "";
-  setPair(0);
+  setPair(index, keepPlayback);
 }
 
 function selection(): Choice[] {
@@ -244,6 +531,9 @@ function settingsFor(group: Group | null): void {
 }
 
 async function prepare(manualOrder: boolean): Promise<void> {
+  if (!searchIsComplete() || !state.group) {
+    return;
+  }
   choices.clear();
   state.plan = null;
   renderTimeline();
@@ -270,14 +560,34 @@ async function prepare(manualOrder: boolean): Promise<void> {
   );
 }
 
-async function chooseGroup(group: Group): Promise<void> {
-  state.group = group;
+function resetPlan(): void {
+  state.plan = null;
+  state.segment = null;
+  choices.clear();
   excludedPairs.clear();
-  state.order = group.videos.map(({ id }) => id);
+  state.order = state.group?.videos.map(({ id }) => id) ?? [];
+  settingsFor(state.group);
+  setAssessment(null);
+  renderTimeline();
+}
+
+function prepareCompletedSelection(): void {
+  if (prepareWhenReady && !state.busy && searchIsComplete()) {
+    prepareWhenReady = false;
+    void run("結合タイムラインを計算中…", () => prepare(false));
+  }
+}
+
+function chooseGroup(group: Group): void {
+  if (state.busy || searchCommandRunning || searchUnavailable) {
+    return;
+  }
+  state.group = group;
   renderGroups();
   renderComparison();
-  settingsFor(group);
-  await prepare(false);
+  resetPlan();
+  prepareWhenReady = searchIsComplete();
+  prepareCompletedSelection();
 }
 
 function color(id: number): string {
@@ -513,11 +823,14 @@ async function loadComparison(): Promise<void> {
     start: pair.aStart + start,
     duration,
   });
-  const right = await invoke<string>("preview_source", {
-    id: pair.b,
-    start: pair.bStart + start,
-    duration,
-  });
+  const stillSelected = () => samePair(pair, state.group?.pairs[state.pair]);
+  const right = stillSelected()
+    ? await invoke<string>("preview_source", { id: pair.b, start: pair.bStart + start, duration })
+    : null;
+  if (right === null || !stillSelected()) {
+    status("候補が更新されました。再生する一致区間を選んでください。");
+    return;
+  }
   player("left-video").src = convertFileSrc(left);
   player("right-video").src = convertFileSrc(right);
   status("左右の動画を再生して比較できます。");
@@ -539,6 +852,7 @@ function renderCompleted(): void {
       const organize = document.createElement("button");
       organize.type = "button";
       organize.textContent = "ゴミ箱へ移す";
+      organize.disabled = !searchIsComplete() || state.busy;
       organize.addEventListener(
         "click",
         () => void run("元動画を確認中…", () => organizeOriginal(video)),
@@ -638,7 +952,8 @@ async function refreshQuarantine(): Promise<void> {
       const action = document.createElement("button");
       action.type = "button";
       action.textContent = text;
-      action.disabled = !item.available;
+      action.toggleAttribute("data-unavailable", !item.available);
+      action.disabled = !item.available || isPending(searchSnapshot?.phase) || state.busy;
       action.addEventListener(
         "click",
         () => void run("退避した動画を確認中…", () => quarantineAction(item, remove)),
@@ -654,34 +969,24 @@ function click(id: string, message: string, action: () => Promise<void>): void {
 }
 
 click("choose-folders", "フォルダを選択中…", async () => {
-  state.folders = await invoke<string[]>("pick_folders");
-  const label = html("folder-label");
-  label.textContent = state.folders.join(" · ") || "未選択";
-  label.title = label.textContent;
+  setFolders(await invoke<string[]>("pick_folders"));
   status(state.folders.length ? `${state.folders.length} 個のフォルダを選択しました。` : "待機中");
 });
 
 required("search-form", HTMLFormElement).addEventListener("submit", (event) => {
   event.preventDefault();
-  void run("選択したフォルダの動画から一致区間を検索中…", async () => {
-    const result = await invoke<ScanResult>("search", { minimum: input("minimum").valueAsNumber });
-    state.groups = groupsOf(result);
-    state.group = null;
-    state.plan = null;
-    renderGroups();
-    renderComparison();
-    settingsFor(null);
-    setAssessment(null);
-    renderTimeline();
-    renderWarnings(result.warnings);
-    status(`${result.videos.length} 本を検索し、${state.groups.length} 組の候補が見つかりました。`);
-  });
+  if (!isPending(searchSnapshot?.phase) && state.folders.length) {
+    void controlSearch("search_start", { minimum: input("minimum").valueAsNumber });
+  }
 });
+button("pause-search").addEventListener("click", () => void controlSearch("search_pause"));
+button("resume-search").addEventListener("click", () => void controlSearch("search_resume"));
+button("cancel-search").addEventListener("click", () => void controlSearch("search_cancel"));
 
 select("pair").addEventListener("change", () => setPair(Number(select("pair").value)));
 input("include-pair").addEventListener("change", () => {
   const pair = state.group?.pairs[state.pair];
-  if (!pair || state.busy) {
+  if (!pair || state.busy || !searchIsComplete()) {
     return;
   }
   if (input("include-pair").checked) {
@@ -775,5 +1080,6 @@ required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) =>
   }
 });
 
-renderGroups(false);
+renderGroups();
 updateActions();
+void pollSearch();

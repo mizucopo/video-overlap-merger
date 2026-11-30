@@ -29,7 +29,10 @@
     <main>
       <div class="workspace">
         <aside class="sidebar" aria-labelledby="candidate-title">
-          <h1 id="candidate-title">重複候補</h1>
+          <div class="panel-heading">
+            <h1 id="candidate-title">重複候補</h1>
+            <span id="partial-results" class="partial-results" hidden>途中結果</span>
+          </div>
           <div id="groups" class="candidate-list">
             <p class="muted">検索するフォルダを選択してください。</p>
           </div>
@@ -179,14 +182,32 @@
           <li class="muted">退避済みの動画はありません。</li>
         </ul>
       </details>
-      <footer class="status-bar">
-        <span id="status" role="status">待機中</span>
-        <details id="warnings" hidden>
-          <summary>検索時の警告</summary>
-          <ul id="warning-list"></ul>
-        </details>
-      </footer>
     </main>
+
+    <footer class="status-bar">
+      <section id="search-status" class="search-status" aria-label="検索状況" hidden>
+        <div class="search-status-body">
+          <div class="search-status-line">
+            <strong id="search-phase" role="status"></strong>
+            <span id="search-stage" role="status"></span>
+            <span id="search-count" class="search-count"></span>
+          </div>
+          <progress id="search-progress" aria-labelledby="search-stage" hidden></progress>
+          <p id="search-message" class="muted" hidden></p>
+        </div>
+        <div class="search-controls">
+          <button id="pause-search" type="button" hidden>一時停止</button>
+          <button id="resume-search" class="primary" type="button" hidden>再開</button>
+          <button id="cancel-search" type="button" hidden>中止</button>
+          <button id="repeat-search" type="submit" form="search-form" hidden>再検索</button>
+        </div>
+      </section>
+      <span id="status" role="status">保存した検索を確認中…</span>
+      <details id="warnings" hidden>
+        <summary>検索時の警告</summary>
+        <ul id="warning-list"></ul>
+      </details>
+    </footer>
 
     <dialog id="confirm-dialog" aria-labelledby="dialog-title">
       <form method="dialog" id="dialog-form">

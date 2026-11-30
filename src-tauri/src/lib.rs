@@ -2,18 +2,23 @@ mod archive;
 mod media;
 mod merge;
 mod scan;
+mod search;
+mod search_store;
 
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
 use archive::{Organization, QuarantinedItem};
 use media::Video;
 use merge::{Choice, ExportAssessment, ExportResult, Plan};
 use scan::ScanResult;
+use search::{Search, Snapshot};
 use serde::Deserialize;
 use tauri::{AppHandle, Manager, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
@@ -21,13 +26,18 @@ use tempfile::TempDir;
 
 #[derive(Default)]
 struct Session {
-    folders: Vec<PathBuf>,
+    folders: Option<SearchFolders>,
     destination: Option<PathBuf>,
-    scan: Option<ScanResult>,
     plan: Option<PreparedPlan>,
     completed: Option<CompletedExport>,
     previews: Vec<PathBuf>,
     preview_directory: Option<TempDir>,
+}
+
+#[derive(Clone)]
+struct SearchFolders {
+    paths: Vec<PathBuf>,
+    mounts: Vec<Option<String>>,
 }
 
 struct PreparedPlan {
@@ -72,47 +82,93 @@ fn directory(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+type SearchState = Result<Arc<Search>, String>;
+
+fn get_search(app: &AppHandle) -> SearchState {
+    app.state::<SearchState>().inner().clone()
+}
+
 #[tauri::command]
 async fn pick_folders(app: AppHandle) -> Result<Vec<PathBuf>, String> {
     with_session(app, |app, session| {
+        let search = get_search(app)?;
+        search.allow_folder_changes()?;
         if let Some(paths) = app.dialog().file().blocking_pick_folders() {
             let folders = paths
                 .into_iter()
                 .map(|path| directory(&path.into_path().map_err(|error| error.to_string())?))
                 .collect::<Result<Vec<_>, _>>()?;
-            session.folders = folders;
+            let mounts = folders
+                .iter()
+                .map(|folder| {
+                    archive::network_mount(folder)
+                        .map_err(|error| format!("{}: {error}", folder.display()))
+                })
+                .collect::<Result<_, _>>()?;
+            session.folders = Some(SearchFolders {
+                paths: folders,
+                mounts,
+            });
         }
-        Ok(session.folders.clone())
+        Ok(session
+            .folders
+            .as_ref()
+            .map_or_else(|| search.folders(), |folders| folders.paths.clone()))
     })
     .await
 }
 
 #[tauri::command]
-async fn search(app: AppHandle, minimum: f64) -> Result<ScanResult, String> {
-    with_session(app, move |_, session| {
-        if session.folders.is_empty() {
-            return Err("検索するフォルダを選択してください。".into());
-        }
-        if !minimum.is_finite() || minimum <= 0.0 {
-            return Err("最短重複時間を正の秒数で入力してください。".into());
-        }
-        media::check_tools()?;
-        let result = scan::scan(session.folders.clone(), minimum)?;
+fn search_state(app: AppHandle, since: Option<u64>) -> Result<Option<Snapshot>, String> {
+    Ok(get_search(&app)?.snapshot(since))
+}
+
+#[tauri::command]
+async fn search_start(app: AppHandle, minimum: f64) -> Result<(), String> {
+    with_session(app, move |app, session| {
+        let search = get_search(app)?;
+        let (folders, mounts) = session.folders.clone().map_or_else(
+            || (search.folders(), None),
+            |folders| (folders.paths, Some(folders.mounts)),
+        );
+        let run = search.start(&folders, minimum, mounts)?;
+        session.folders = None;
         session.plan = None;
-        session.scan = Some(result.clone());
-        Ok(result)
+        spawn_blocking(move || search.work(run));
+        Ok(())
     })
     .await
+}
+
+#[tauri::command]
+async fn search_resume(app: AppHandle) -> Result<(), String> {
+    with_session(app, |app, session| {
+        let search = get_search(app)?;
+        let run = search.resume()?;
+        session.plan = None;
+        spawn_blocking(move || search.work(run));
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+fn search_pause(app: AppHandle) -> Result<(), String> {
+    get_search(&app)?.pause()
+}
+
+#[tauri::command]
+async fn search_cancel(app: AppHandle) -> Result<(), String> {
+    spawn_blocking(move || get_search(&app)?.cancel())
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn prepare_plan(app: AppHandle, request: PlanRequest) -> Result<Plan, String> {
-    with_session(app, move |_, session| {
+    with_session(app, move |app, session| {
         session.plan = None;
-        let scan = session
-            .scan
-            .as_ref()
-            .ok_or("先に動画を検索してください。")?;
+        let scan = get_search(app)?.complete_result()?;
         let matches = request
             .pair_indexes
             .iter()
@@ -138,16 +194,18 @@ async fn prepare_plan(app: AppHandle, request: PlanRequest) -> Result<Plan, Stri
     .await
 }
 
-fn source(scan: Option<&ScanResult>, id: usize) -> Result<&Video, String> {
-    scan.and_then(|scan| scan.videos.iter().find(|video| video.id == id))
+fn source(scan: &ScanResult, id: usize) -> Result<&Video, String> {
+    scan.videos
+        .iter()
+        .find(|video| video.id == id)
         .ok_or_else(|| "検索結果にその動画がありません。".into())
 }
 
-fn prepared(session: &Session) -> Result<(&ScanResult, &PreparedPlan), String> {
-    let scan = session
-        .scan
-        .as_ref()
-        .ok_or("先に動画を検索してください。")?;
+fn prepared<'a>(
+    app: &AppHandle,
+    session: &'a Session,
+) -> Result<(Arc<ScanResult>, &'a PreparedPlan), String> {
+    let scan = get_search(app)?.complete_result()?;
     let plan = session
         .plan
         .as_ref()
@@ -155,8 +213,8 @@ fn prepared(session: &Session) -> Result<(&ScanResult, &PreparedPlan), String> {
     Ok((scan, plan))
 }
 
-fn default_destination(session: &Session, basis_id: usize) -> Result<&Path, String> {
-    source(session.scan.as_ref(), basis_id)?
+fn default_destination(scan: &ScanResult, basis_id: usize) -> Result<&Path, String> {
+    source(scan, basis_id)?
         .path
         .parent()
         .ok_or_else(|| "基準動画のフォルダを取得できません。".into())
@@ -166,7 +224,8 @@ fn default_destination(session: &Session, basis_id: usize) -> Result<&Path, Stri
 async fn pick_destination(app: AppHandle, basis_id: usize) -> Result<Option<PathBuf>, String> {
     with_session(app, move |app, session| {
         let mut dialog = app.dialog().file();
-        if let Ok(initial) = default_destination(session, basis_id) {
+        let scan = get_search(app)?.complete_result()?;
+        if let Ok(initial) = default_destination(&scan, basis_id) {
             dialog = dialog.set_directory(session.destination.as_deref().unwrap_or(initial));
         }
         if let Some(path) = dialog.blocking_pick_folder() {
@@ -190,8 +249,8 @@ async fn reset_destination(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn assess_export(app: AppHandle, choices: Vec<Choice>) -> Result<ExportAssessment, String> {
-    with_session(app, move |_, session| {
-        let (scan, prepared) = prepared(session)?;
+    with_session(app, move |app, session| {
+        let (scan, prepared) = prepared(app, session)?;
         merge::analyze(&scan.videos, &prepared.plan, &choices)
     })
     .await
@@ -216,22 +275,22 @@ async fn write_export(
     basis_id: usize,
     name: String,
 ) -> Result<ExportResult, String> {
-    with_session(app, move |_, session| {
+    with_session(app, move |app, session| {
         let output_name = output_name(&name)?;
-        let (scan, prepared) = prepared(session)?;
+        let (scan, prepared) = prepared(app, session)?;
         if !prepared.source_ids.contains(&basis_id) {
             return Err("基準動画は結合候補から選択してください。".into());
         }
         let parent = session
             .destination
             .as_deref()
-            .unwrap_or(default_destination(session, basis_id)?);
+            .unwrap_or(default_destination(&scan, basis_id)?);
         let destination = directory(parent)?.join(output_name);
         let originals = prepared
             .source_ids
             .iter()
             .map(|id| {
-                let video = source(Some(scan), *id)?;
+                let video = source(&scan, *id)?;
                 video.identity.verify(&video.path).map_err(|error| {
                     format!("元動画の状態が変わりました。{}: {error}", video.name)
                 })?;
@@ -302,8 +361,9 @@ async fn preview_source(
     duration: f64,
 ) -> Result<PathBuf, String> {
     with_session(app, move |app, session| {
-        let video = source(session.scan.as_ref(), id)?.clone();
-        create_preview(app, session, &video, start, duration)
+        let scan = get_search(app)?.result();
+        let video = source(&scan, id)?;
+        create_preview(app, session, video, start, duration)
     })
     .await
 }
@@ -341,7 +401,8 @@ fn verified_export(session: &mut Session) -> Result<&mut CompletedExport, String
 
 #[tauri::command]
 async fn confirm_output(app: AppHandle) -> Result<(), String> {
-    with_session(app, |_, session| {
+    with_session(app, |app, session| {
+        get_search(app)?.complete_result()?;
         let completed = verified_export(session)?;
         if !completed.previewed {
             return Err("書き出した動画を先にプレビューしてください。".into());
@@ -365,6 +426,7 @@ async fn organize_original(
     allow_nas_quarantine: bool,
 ) -> Result<Organization, String> {
     with_session(app, move |app, session| {
+        get_search(app)?.complete_result()?;
         let completed = verified_export(session)?;
         if !completed.confirmed {
             return Err("書き出した動画を確認してから元動画を整理してください。".into());
@@ -403,6 +465,7 @@ async fn restore_quarantine(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 async fn delete_quarantine(app: AppHandle, id: String, confirmation: String) -> Result<(), String> {
     with_session(app, move |app, _| {
+        get_search(app)?.allow_folder_changes()?;
         archive::delete(&archive_root(app)?, &id, &confirmation)
     })
     .await
@@ -413,9 +476,44 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(Session::default()))
+        .setup(|app| {
+            let search = archive_root(app.handle())
+                .and_then(|path| Search::open(path.join("search.sqlite3")))
+                .map(Arc::new);
+            if let Ok(search) = &search {
+                let app = app.handle().clone();
+                let search = Arc::clone(search);
+                thread::spawn(move || {
+                    let maintenance_interval = Duration::from_secs(5 * 60);
+                    let mut next_maintenance = Instant::now();
+                    loop {
+                        if let Some(run) = search.resume_if_connected() {
+                            let search = Arc::clone(&search);
+                            spawn_blocking(move || search.work(run));
+                        }
+                        let session = app.state::<Mutex<Session>>();
+                        if Instant::now() >= next_maintenance
+                            && let Ok(_idle) = session.try_lock()
+                        {
+                            if let Err(error) = search.maintain() {
+                                eprintln!("検索データを整理できません: {error}");
+                            }
+                            next_maintenance = Instant::now() + maintenance_interval;
+                        }
+                        thread::sleep(Duration::from_secs(5));
+                    }
+                });
+            }
+            app.manage(search);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             pick_folders,
-            search,
+            search_state,
+            search_start,
+            search_resume,
+            search_pause,
+            search_cancel,
             prepare_plan,
             pick_destination,
             reset_destination,

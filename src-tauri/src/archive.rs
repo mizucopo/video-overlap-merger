@@ -12,9 +12,53 @@ pub(crate) struct FileIdentity {
     device: u64,
     inode: u64,
     size: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
+    modified: FileTimestamp,
+    created: Option<FileTimestamp>,
     changed: (i64, i64),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct FileTimestamp {
+    secs_since_epoch: u64,
+    nanos_since_epoch: u32,
+    // Keep the original persisted shape for timestamps on or after the epoch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    before_epoch: bool,
+}
+
+impl From<SystemTime> for FileTimestamp {
+    fn from(time: SystemTime) -> Self {
+        let (duration, before_epoch) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => (duration, false),
+            Err(error) => (error.duration(), true),
+        };
+        Self {
+            secs_since_epoch: duration.as_secs(),
+            nanos_since_epoch: duration.subsec_nanos(),
+            before_epoch,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn file_timestamps_load_the_old_shape_and_support_times_before_epoch() {
+    use std::time::Duration;
+
+    let epoch = SystemTime::UNIX_EPOCH;
+    let delta = Duration::new(10, 152);
+    let old_representation = serde_json::to_string(&(epoch + delta)).unwrap();
+    let legacy: FileTimestamp = serde_json::from_str(&old_representation).unwrap();
+    assert_eq!(legacy, FileTimestamp::from(epoch + delta));
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), old_representation);
+
+    let before = FileTimestamp::from(epoch - delta);
+    let serialized = serde_json::to_string(&before).unwrap();
+    assert_eq!(
+        serde_json::from_str::<FileTimestamp>(&serialized).unwrap(),
+        before
+    );
+    assert_ne!(before, legacy);
 }
 
 impl FileIdentity {
@@ -30,8 +74,8 @@ impl FileIdentity {
             device: metadata.dev(),
             inode: metadata.ino(),
             size: metadata.len(),
-            modified: metadata.modified()?,
-            created: metadata.created().ok(),
+            modified: metadata.modified()?.into(),
+            created: metadata.created().ok().map(Into::into),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
@@ -60,6 +104,14 @@ pub(crate) enum Organization {
     Trashed,
     Quarantined { item: QuarantinedItem },
     QuarantineAvailable { reason: String },
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::network_mount;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn network_mount(_path: &Path) -> io::Result<Option<String>> {
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -157,6 +209,37 @@ mod macos {
             }
             Ok(())
         }
+    }
+
+    pub(crate) fn network_mount(path: &Path) -> io::Result<Option<String>> {
+        let directory = File::open(path)?;
+        if !directory.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "フォルダを読み取れません。",
+            ));
+        }
+        let volume = Volume::read(&directory)?;
+        // An unmounted share can leave a directory on the underlying system volume.
+        if !volume.network
+            && path.starts_with("/Volumes")
+            && path != Path::new("/Volumes")
+            && !Path::new(OsStr::from_bytes(&volume.mount)).starts_with("/Volumes")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "ボリュームがマウントされていません。",
+            ));
+        }
+        if volume.network {
+            use sha2::{Digest, Sha256};
+            let description = serde_json::to_vec(&volume).map_err(io::Error::other)?;
+            let signature = Sha256::digest(description);
+            return serde_json::to_string(signature.as_slice())
+                .map(Some)
+                .map_err(io::Error::other);
+        }
+        Ok(None)
     }
 
     #[derive(Deserialize, Serialize)]
