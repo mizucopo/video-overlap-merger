@@ -24,7 +24,7 @@ const MIN_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS searches (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'cancelled')),
         folders TEXT NOT NULL,
         minimum REAL NOT NULL CHECK (minimum > 0),
@@ -46,12 +46,14 @@ const SCHEMA: &str = "
         path TEXT NOT NULL,
         identity TEXT NOT NULL,
         version INTEGER NOT NULL,
+        attempt INTEGER NOT NULL,
         video TEXT NOT NULL,
         digest BLOB NOT NULL,
         frames BLOB NOT NULL,
         warning TEXT,
         last_used INTEGER NOT NULL DEFAULT (unixepoch()),
-        UNIQUE (path, identity, version)
+        CHECK ((attempt = 0 AND warning IS NULL) OR (attempt > 0 AND warning IS NOT NULL)),
+        UNIQUE (path, identity, version, attempt)
     );
     CREATE INDEX IF NOT EXISTS analyses_by_content ON analyses (version, digest)
         WHERE warning IS NULL;
@@ -472,17 +474,19 @@ impl Store {
 
     pub(crate) fn find_analysis(
         &self,
+        run: &Run,
         path: &Path,
         identity: &FileIdentity,
     ) -> Result<Option<Analysis>, String> {
         self.db
             .prepare_cached(
                 "SELECT id, video, digest FROM analyses
-                 WHERE path = ?1 AND identity = ?2 AND version = ?3",
+                 WHERE path = ?1 AND identity = ?2 AND version = ?3 AND attempt IN (0, ?4)
+                 ORDER BY attempt DESC LIMIT 1",
             )
             .map_err(storage_error)?
             .query_row(
-                params![path_text(path)?, json(identity)?, ANALYSIS_VERSION],
+                params![path_text(path)?, json(identity)?, ANALYSIS_VERSION, run.id],
                 analysis_from_row,
             )
             .optional()
@@ -491,32 +495,37 @@ impl Store {
 
     pub(crate) fn save_analysis(
         &self,
+        run: &Run,
         video: &Video,
         digest: &[u8],
         frames: &[u8],
         warning: Option<&str>,
     ) -> Result<Analysis, String> {
+        // Keep a decode warning and its dependent comparisons within the search that found it.
+        let attempt = warning.map_or(0, |_| run.id);
         let transaction = self.db.unchecked_transaction().map_err(storage_error)?;
-        transaction
+        let analysis = transaction
             .prepare_cached(
-                "INSERT INTO analyses (path, identity, version, video, digest, frames, warning)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (path, identity, version) DO NOTHING",
+                "INSERT INTO analyses (path, identity, version, attempt, video, digest, frames, warning)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (path, identity, version, attempt) DO UPDATE SET attempt = excluded.attempt
+                 RETURNING id, video, digest",
             )
             .map_err(storage_error)?
-            .execute(params![
-                path_text(&video.path)?,
-                json(&video.identity)?,
-                ANALYSIS_VERSION,
-                json(video)?,
-                digest,
-                frames,
-                warning
-            ])
+            .query_row(
+                params![
+                    path_text(&video.path)?,
+                    json(&video.identity)?,
+                    ANALYSIS_VERSION,
+                    attempt,
+                    json(video)?,
+                    digest,
+                    frames,
+                    warning
+                ],
+                analysis_from_row,
+            )
             .map_err(storage_error)?;
-        let analysis = self
-            .find_analysis(&video.path, &video.identity)?
-            .ok_or("保存した動画解析を取得できません。")?;
         transaction.commit().map_err(storage_error)?;
         Ok(analysis)
     }
@@ -844,7 +853,7 @@ mod tests {
     fn add(store: &Store, run: &Run, path: &Path) -> usize {
         fs::write(path, b"video data").unwrap();
         let analysis = store
-            .save_analysis(&video(path), b"digest", b"frames", None)
+            .save_analysis(run, &video(path), b"digest", b"frames", None)
             .unwrap();
         store.link_analysis(run, analysis.video.id).unwrap();
         analysis.video.id
@@ -950,7 +959,7 @@ mod tests {
         assert!(store.has_pair(&run, a, b).unwrap());
         assert!(store.find_pair(&run, a, b).unwrap().unwrap().is_empty());
         let saved_a = store
-            .find_analysis(&paths[0], &FileIdentity::read(&paths[0]).unwrap())
+            .find_analysis(&run, &paths[0], &FileIdentity::read(&paths[0]).unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(saved_a.video.id, a);
@@ -973,7 +982,7 @@ mod tests {
         assert_eq!(store.result(&run).unwrap().videos.len(), 2);
 
         let replacement = store
-            .save_analysis(&video(&paths[0]), b"new", b"frames", None)
+            .save_analysis(&run, &video(&paths[0]), b"new", b"frames", None)
             .unwrap()
             .video
             .id;
@@ -1007,7 +1016,7 @@ mod tests {
             let path = directory.path().join(name);
             fs::write(&path, data).unwrap();
             let analysis = store
-                .save_analysis(&video(&path), data, b"frames", None)
+                .save_analysis(&run, &video(&path), data, b"frames", None)
                 .unwrap();
             store.link_analysis(&run, analysis.video.id).unwrap();
             analysis.video.id
@@ -1034,6 +1043,82 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retries_warning_bearing_analysis_in_a_new_search() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("search.sqlite")).unwrap();
+        let folders = [directory.path().to_owned()];
+        let previous = store.start(&folders, 1.0, None, BTreeMap::new()).unwrap();
+        let a_path = directory.path().join("a.mp4");
+        fs::write(&a_path, b"transient decode failure").unwrap();
+        let a = video(&a_path);
+        let failed = store
+            .save_analysis(&previous, &a, b"a digest", &[], Some("decode warning"))
+            .unwrap()
+            .video
+            .id;
+        assert!(store.find_content(b"a digest").unwrap().is_none());
+        assert_eq!(
+            store
+                .find_analysis(&previous, &a_path, &a.identity)
+                .unwrap()
+                .unwrap()
+                .video
+                .id,
+            failed
+        );
+        store.link_analysis(&previous, failed).unwrap();
+        let b_path = directory.path().join("b.mp4");
+        let b = add(&store, &previous, &b_path);
+        store.save_pair(&previous, failed, b, &[]).unwrap();
+        store.complete(&previous, 1).unwrap();
+
+        let fresh = store.start(&folders, 1.0, None, BTreeMap::new()).unwrap();
+        assert!(
+            store
+                .find_analysis(&fresh, &a_path, &a.identity)
+                .unwrap()
+                .is_none()
+        );
+        let recovered = store
+            .save_analysis(&fresh, &a, b"a digest", b"frames", None)
+            .unwrap()
+            .video
+            .id;
+        assert_ne!(recovered, failed);
+        assert_eq!(
+            store.find_content(b"a digest").unwrap().unwrap().video.id,
+            recovered
+        );
+        assert!(store.find_pair(&fresh, recovered, b).unwrap().is_none());
+        assert!(
+            store
+                .find_pair(&previous, failed, b)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let b = store
+            .find_analysis(&fresh, &b_path, &FileIdentity::read(&b_path).unwrap())
+            .unwrap()
+            .unwrap()
+            .video
+            .id;
+        store.link_analysis(&fresh, recovered).unwrap();
+        store.link_analysis(&fresh, b).unwrap();
+        store
+            .save_pair(&fresh, recovered, b, &[overlap(recovered, b)])
+            .unwrap();
+        assert_eq!(store.result(&fresh).unwrap().matches.len(), 1);
+        assert!(store.result(&fresh).unwrap().warnings.is_empty());
+
+        let saved = store.completed().unwrap().unwrap();
+        assert_eq!(saved.id, previous.id);
+        let result = store.result(&saved).unwrap();
+        assert_eq!(result.warnings, ["decode warning"]);
+        assert!(result.matches.is_empty());
     }
 
     #[test]

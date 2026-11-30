@@ -412,20 +412,21 @@ fn file_error(run: &Run, path: &Path, error: io::Error, stopped: &impl Fn() -> b
         return failure;
     }
     let message = format!("{}: {error}", path.display());
-    if network_source(run, path)
-        && matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::NotConnected
-                | io::ErrorKind::BrokenPipe
-                | io::ErrorKind::NetworkDown
-                | io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::HostUnreachable
-                | io::ErrorKind::StaleNetworkFileHandle
-        )
-    {
+    let connection_error = matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::StaleNetworkFileHandle
+    );
+    #[cfg(target_os = "macos")]
+    let connection_error = connection_error || error.raw_os_error() == Some(libc::EIO);
+    if connection_error && network_source(run, path) {
         Failure::Disconnected(message)
     } else {
         Failure::Waiting(message)
@@ -504,11 +505,12 @@ fn process(
 
     let mut warnings = Vec::new();
     let mut nested_mounts = BTreeMap::new();
-    let inventory = scan::inventory(&run.folders, &mut warnings, &mut nested_mounts, stopped)
-        .map_err(|error| file_error(run, &run.folders[0], error, stopped))?;
+    let inventory = scan::inventory(&run.folders, &mut warnings, &mut nested_mounts, stopped);
     for (path, signature) in nested_mounts {
         run.nested_mounts.entry(path).or_insert(signature);
     }
+    let inventory =
+        inventory.map_err(|error| file_error(run, &error.path, error.cause, stopped))?;
     mounts(run)?;
     check_stop(stopped)?;
     run.stage = Stage::Analyzing;
@@ -521,7 +523,7 @@ fn process(
     let mut analyses = Vec::with_capacity(inventory.len());
     for (path, identity) in &inventory {
         check_stop(stopped)?;
-        let analysis = match store.find_analysis(path, identity)? {
+        let analysis = match store.find_analysis(run, path, identity)? {
             Some(cached) => Some(cached),
             None => analyze(store, run, path, identity, stopped)?,
         };
@@ -669,6 +671,7 @@ fn analyze(
             .into_owned();
         cached.video.identity = identity.clone();
         return Ok(Some(store.save_analysis(
+            run,
             &cached.video,
             &digest,
             &frames,
@@ -702,6 +705,7 @@ fn analyze(
         }
     };
     Ok(Some(store.save_analysis(
+        run,
         &video,
         &digest,
         &frames,

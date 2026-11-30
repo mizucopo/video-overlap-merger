@@ -49,43 +49,70 @@ pub(crate) struct Overlap {
     pub(crate) kind: MatchKind,
 }
 
+#[derive(Debug)]
+pub(crate) struct WalkError {
+    pub(crate) path: PathBuf,
+    pub(crate) cause: io::Error,
+}
+
+impl WalkError {
+    fn at(path: &Path) -> impl FnOnce(io::Error) -> Self + '_ {
+        |cause| Self {
+            path: path.to_path_buf(),
+            cause,
+        }
+    }
+}
+
 pub(crate) fn inventory(
     folders: &[PathBuf],
     warnings: &mut Vec<String>,
     nested_mounts: &mut BTreeMap<PathBuf, String>,
     stopped: &impl Fn() -> bool,
-) -> io::Result<BTreeMap<PathBuf, FileIdentity>> {
+) -> Result<BTreeMap<PathBuf, FileIdentity>, WalkError> {
     let mut pending = Vec::new();
     for folder in folders {
-        if !fs::symlink_metadata(folder)?.is_dir() || is_quarantine(folder) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("通常のフォルダを選択してください。{}", folder.display()),
-            ));
+        let metadata = fs::symlink_metadata(folder).map_err(WalkError::at(folder))?;
+        if !metadata.is_dir() || is_quarantine(folder) {
+            return Err(WalkError {
+                path: folder.clone(),
+                cause: io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "通常のフォルダを選択してください。",
+                ),
+            });
         }
-        pending.push((folder.canonicalize()?, None));
+        pending.push((folder.canonicalize().map_err(WalkError::at(folder))?, None));
     }
     let mut visited = BTreeSet::new();
     let mut files = BTreeMap::new();
     while let Some((directory, parent_device)) = pending.pop() {
-        check_stopped(stopped)?;
+        check_stopped(stopped).map_err(WalkError::at(&directory))?;
         if !visited.insert(directory.clone()) {
             continue;
         }
-        let device = fs::symlink_metadata(&directory)?.dev();
+        let metadata = fs::symlink_metadata(&directory).map_err(WalkError::at(&directory))?;
+        if !metadata.is_dir() {
+            return Err(WalkError {
+                path: directory,
+                cause: io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "走査中にフォルダの状態が変わりました。",
+                ),
+            });
+        }
+        let device = metadata.dev();
         if parent_device.is_some_and(|parent| parent != device)
-            && let Some(signature) = network_mount(&directory)?
+            && let Some(signature) = network_mount(&directory).map_err(WalkError::at(&directory))?
         {
             nested_mounts.insert(directory.clone(), signature);
         }
-        let children = fs::read_dir(&directory).map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
-        })?;
+        let children = fs::read_dir(&directory).map_err(WalkError::at(&directory))?;
         for child in children {
-            check_stopped(stopped)?;
-            let child = child?;
-            let kind = child.file_type()?;
+            check_stopped(stopped).map_err(WalkError::at(&directory))?;
+            let child = child.map_err(WalkError::at(&directory))?;
             let path = child.path();
+            let kind = child.file_type().map_err(WalkError::at(&path))?;
             if kind.is_dir() && !is_quarantine(&path) {
                 pending.push((path, Some(device)));
             } else if kind.is_file() && is_video(&path) {
@@ -96,9 +123,7 @@ pub(crate) fn inventory(
                     ));
                     continue;
                 }
-                let identity = FileIdentity::read(&path).map_err(|error| {
-                    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-                })?;
+                let identity = FileIdentity::read(&path).map_err(WalkError::at(&path))?;
                 files.insert(path, identity);
             }
         }
@@ -701,6 +726,22 @@ mod tests {
             vec![wanted.canonicalize().unwrap()],
         );
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn scan_failure_identifies_the_later_unavailable_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let local = fixture.path().canonicalize().unwrap();
+        let unavailable = local.join("unavailable-share");
+        let error = inventory(
+            &[local, unavailable.clone()],
+            &mut Vec::new(),
+            &mut BTreeMap::new(),
+            &|| false,
+        )
+        .unwrap_err();
+        assert_eq!(error.path, unavailable);
+        assert_eq!(error.cause.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
