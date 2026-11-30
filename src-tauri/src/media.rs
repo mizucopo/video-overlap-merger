@@ -1,0 +1,241 @@
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::archive::FileIdentity;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Video {
+    pub(crate) id: usize,
+    pub(crate) path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) duration: f64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: f64,
+    pub(crate) bit_rate: u64,
+    pub(crate) has_audio: bool,
+    pub(crate) video_index: usize,
+    pub(crate) audio_index: Option<usize>,
+    #[serde(skip)]
+    pub(crate) identity: FileIdentity,
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    format: Option<Format>,
+    streams: Vec<Stream>,
+}
+
+#[derive(Deserialize)]
+struct Format {
+    duration: Option<String>,
+    bit_rate: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Stream {
+    index: usize,
+    codec_type: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    avg_frame_rate: Option<String>,
+    duration: Option<String>,
+    disposition: Option<Disposition>,
+}
+
+#[derive(Deserialize)]
+struct Disposition {
+    attached_pic: u8,
+    default: u8,
+}
+
+fn executable(name: &str) -> Command {
+    let binary = ["/opt/homebrew/bin", "/usr/local/bin"]
+        .into_iter()
+        .map(|directory| Path::new(directory).join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(name));
+    let mut command = Command::new(binary);
+    command.stdin(Stdio::null());
+    command
+}
+
+pub(crate) fn ffmpeg() -> Command {
+    executable("ffmpeg")
+}
+
+pub(crate) fn ffprobe() -> Command {
+    executable("ffprobe")
+}
+
+pub(crate) fn input_options(command: &mut Command) -> &mut Command {
+    // Limit this to self-contained media, including when an extension conceals a playlist.
+    command.args([
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegtsraw,mpegvideo,mxf,flv,ogg,asf,asf_o,rm,dv",
+    ])
+}
+
+pub(crate) fn check_tools() -> Result<(), String> {
+    for (name, mut command) in [("ffmpeg", ffmpeg()), ("ffprobe", ffprobe())] {
+        if !command
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return Err(format!(
+                "{name} を起動できません。Homebrew で brew install ffmpeg を実行してください。"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn best_stream<'a>(streams: &'a [Stream], kind: &str) -> Option<&'a Stream> {
+    streams
+        .iter()
+        .filter(|stream| {
+            stream.codec_type == kind
+                && stream
+                    .disposition
+                    .as_ref()
+                    .is_none_or(|disposition| disposition.attached_pic == 0)
+        })
+        .max_by_key(|stream| {
+            (
+                stream
+                    .disposition
+                    .as_ref()
+                    .map_or(0, |disposition| disposition.default),
+                std::cmp::Reverse(stream.index),
+            )
+        })
+}
+
+fn frame_rate(value: &str) -> Option<f64> {
+    let (numerator, denominator) = value.split_once('/')?;
+    let fps = numerator.parse::<f64>().ok()? / denominator.parse::<f64>().ok()?;
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+pub(crate) fn probe(path: &Path, id: usize) -> Result<Video, String> {
+    let identity = FileIdentity::read(path).map_err(|error| error.to_string())?;
+    let mut command = ffprobe();
+    let output = input_options(command.args(["-v", "error"]))
+        .args(["-show_format", "-show_streams", "-of", "json", "-i"])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("ffprobe を起動できません: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let data: Probe = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+    let stream = best_stream(&data.streams, "video").ok_or("映像トラックがありません。")?;
+    let audio_index = best_stream(&data.streams, "audio").map(|audio| audio.index);
+    let format = data.format.ok_or("動画の形式を取得できません。")?;
+    let duration = [stream.duration.as_deref(), format.duration.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.parse::<f64>().ok())
+        .find(|value| *value > 0.0 && Duration::try_from_secs_f64(*value).is_ok())
+        .ok_or("動画の長さを取得できません。")?;
+    let name = path
+        .file_name()
+        .ok_or("動画のファイル名を取得できません。")?
+        .to_string_lossy()
+        .into_owned();
+    identity.verify(path).map_err(|error| error.to_string())?;
+    Ok(Video {
+        id,
+        path: path.to_path_buf(),
+        name,
+        duration,
+        width: stream.width.unwrap_or(0),
+        height: stream.height.unwrap_or(0),
+        fps: stream
+            .avg_frame_rate
+            .as_deref()
+            .and_then(frame_rate)
+            .unwrap_or(0.0),
+        bit_rate: format
+            .bit_rate
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        has_audio: audio_index.is_some(),
+        video_index: stream.index,
+        audio_index,
+        identity,
+    })
+}
+
+pub(crate) fn preview(
+    video: &Video,
+    start: f64,
+    length: f64,
+    destination: &Path,
+) -> Result<(), String> {
+    video
+        .identity
+        .verify(&video.path)
+        .map_err(|error| error.to_string())?;
+    if !start.is_finite()
+        || start < 0.0
+        || start >= video.duration
+        || !length.is_finite()
+        || length <= 0.0
+    {
+        return Err("プレビューの範囲が動画の長さを超えています。".into());
+    }
+    let mut command = ffmpeg();
+    input_options(command.args(["-v", "error", "-nostdin", "-y"]))
+        .arg("-ss")
+        .arg(format!("{start:.6}"))
+        .arg("-i")
+        .arg(&video.path)
+        .arg("-t")
+        .arg(format!(
+            "{:.6}",
+            length.min(video.duration - start).min(30.0)
+        ))
+        .arg("-map")
+        .arg(format!("0:{}", video.video_index));
+    if let Some(index) = video.audio_index {
+        command.arg("-map").arg(format!("0:{index}"));
+    }
+    let output = command
+        .args([
+            "-vf",
+            "scale=w='min(iw,960)':h=540:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(destination)
+        .output()
+        .map_err(|error| format!("プレビューを作成できません: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "プレビューを作成できません: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    video
+        .identity
+        .verify(&video.path)
+        .map_err(|error| error.to_string())
+}
