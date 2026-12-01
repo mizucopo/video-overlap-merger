@@ -24,6 +24,17 @@ npm run tauri -- dev
 
 ローカルで macOS 用のアプリを作るには `npm run tauri -- build --bundles app` を実行します。開発時の品質チェックは `npm run check` です。
 
+### アプリアイコンの再生成
+
+原本は `src-tauri/icons/app-icon.svg` です。編集後、`npm ci` を済ませたリポジトリのルートで、Tauri のバンドル設定が参照する 6 ファイルを更新します。
+
+```sh
+icon_dir=$(mktemp -d)
+npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
+  cp "$icon_dir/32x32.png" "$icon_dir/128x128.png" "$icon_dir/128x128@2x.png" \
+    "$icon_dir/icon.icns" "$icon_dir/icon.ico" "$icon_dir/icon.png" src-tauri/icons/
+```
+
 ## 使い方
 
 1. 本体・外付け・マウント済み NAS からフォルダを選択します。検索は選択フォルダとそのサブフォルダが対象です。「最短重複時間」は初期値 60 秒で、直接変更できます。短い完全一致も候補になります。

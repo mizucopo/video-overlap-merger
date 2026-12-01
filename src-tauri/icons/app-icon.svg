@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#683645" />
+      <stop offset="1" stop-color="#321d2e" />
+    </linearGradient>
+  </defs>
+
+  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#plate)" stroke="#ad7480" stroke-width="24" />
+
+  <!-- The shared interval has the same horizontal bounds on both tracks. -->
+  <g fill="#bd899a">
+    <rect x="174" y="326" width="488" height="136" rx="68" />
+    <rect x="362" y="562" width="488" height="136" rx="68" />
+  </g>
+  <g fill="#ffc05c">
+    <path d="M362 326h232a68 68 0 0 1 0 136H362Z" />
+    <path d="M430 562h232v136H430a68 68 0 0 1 0-136Z" />
+  </g>
+</svg>
