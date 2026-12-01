@@ -651,10 +651,25 @@ def update_versions(git, tree, policy, version, revision):
     return git.patch_tree(tree, changes)
 
 
+class GitHubTemporaryError(PreparationError):
+    """A gateway failure or network timeout."""
+
+
 class GitHub:
+    ASSOCIATION_BATCH_SIZE = 50
+    ASSOCIATION_SMALL_BATCH_SIZE = 10
+    ASSOCIATION_PAGE_SIZE = 100
+    ASSOCIATION_SMALL_PAGE_SIZE = 25
+    ASSOCIATION_FAILURE_LIMIT = 12
+    ASSOCIATION_RECOVERY_LIMIT = 100
+
     def __init__(self, repository=None):
         self.repository = repository or os.environ["GITHUB_REPOSITORY"]
         self.root = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+        self.association_batch_size = self.ASSOCIATION_BATCH_SIZE
+        self.association_page_size = self.ASSOCIATION_PAGE_SIZE
+        self.association_failures = 0
+        self.association_recovery_requests = 0
 
     def api(self, path, method="GET", payload=None, missing=False, raw=False):
         url = (
@@ -683,14 +698,25 @@ class GitHub:
             with request.urlopen(req, timeout=30) as response:  # nosec B310
                 body = response.read()
         except error.HTTPError as exc:
+            exc.close()
             if missing and exc.code == 404:
                 return None
+            if exc.code in {502, 503, 504}:
+                raise GitHubTemporaryError(
+                    f"GitHub API {method} {path}: HTTP {exc.code}"
+                ) from None
             raise PreparationError(
                 f"GitHub API {method} {path}: HTTP {exc.code}; "
                 "check token and permissions"
-            ) from exc
+            ) from None
         except error.URLError as exc:
-            raise PreparationError(f"GitHub API unavailable: {exc.reason}") from exc
+            if isinstance(exc.reason, TimeoutError):
+                raise GitHubTemporaryError("GitHub API communication timeout") from None
+            raise PreparationError(
+                f"GitHub API unavailable: {type(exc.reason).__name__}"
+            ) from None
+        except TimeoutError:
+            raise GitHubTemporaryError("GitHub API communication timeout") from None
         if raw:
             return body.decode()
         if not body:
@@ -716,55 +742,127 @@ class GitHub:
         for _, candidates in self.commit_associations(commits):
             yield from candidates
 
-    def commit_associations(self, commits):
+    def _association_repository(self, pending):
+        if self.association_failures:
+            # Include successful requests after a timeout, even after splitting.
+            require(
+                self.association_recovery_requests < self.ASSOCIATION_RECOVERY_LIMIT,
+                "GitHub commit association recovery request budget exhausted",
+            )
+            self.association_recovery_requests += 1
         owner, name = self.repository.split("/")
-        for start in range(0, len(commits), 50):
-            batch = commits[start : start + 50]
+        declarations = ["$owner:String!", "$name:String!"]
+        variables = {"owner": owner, "name": name}
+        fields = []
+        for alias, (sha, cursor) in pending.items():
+            declarations.extend([f"${alias}:GitObjectID!", f"${alias}After:String"])
+            variables.update({alias: sha, alias + "After": cursor})
+            fields.append(
+                f"{alias}:object(oid:${alias}) "
+                "{ ... on Commit { "
+                f"associatedPullRequests(first:{self.association_page_size},"
+                f"after:${alias}After) "
+                "{ nodes { number merged baseRefName } "
+                "pageInfo { hasNextPage endCursor } } } }"
+            )
+        query = (
+            f"query({','.join(declarations)}) "
+            "{ repository(owner:$owner,name:$name) { " + " ".join(fields) + " } }"
+        )
+        try:
+            result = self.api(
+                "/graphql",
+                method="POST",
+                payload={"query": query, "variables": variables},
+            )
+        except ValueError:
+            raise PreparationError("Invalid GitHub commit association JSON") from None
+        require(
+            isinstance(result, dict) and not result.get("errors"),
+            "GitHub commit association query failed",
+        )
+        data = result.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        require(
+            isinstance(repository, dict) and repository,
+            "GitHub commit association repository unavailable",
+        )
+        return repository
+
+    def _association_results(self, pending):
+        remaining = list(pending.items())
+        start = 0
+        attempt = 1
+        recovering = False
+        while start < len(remaining):
+            chunk = dict(remaining[start : start + self.association_batch_size])
+            try:
+                repository = self._association_repository(chunk)
+            except GitHubTemporaryError as exc:
+                recovering = True
+                self.association_failures += 1
+                print(
+                    f"{exc} during commit association lookup "
+                    f"(attempt {attempt}/3, {len(chunk)} commits, "
+                    f"page size {self.association_page_size})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                # The limit covers all batches, pages and recalculations.
+                if self.association_failures >= self.ASSOCIATION_FAILURE_LIMIT:
+                    raise PreparationError(
+                        "GitHub commit association retry budget exhausted "
+                        f"after {self.association_failures} temporary failures"
+                    ) from None
+                if attempt < 3:
+                    time.sleep(attempt)
+                    attempt += 1
+                    continue
+                if len(chunk) > 1:
+                    self.association_batch_size = (
+                        self.ASSOCIATION_SMALL_BATCH_SIZE
+                        if len(chunk) > self.ASSOCIATION_SMALL_BATCH_SIZE
+                        else 1
+                    )
+                elif self.association_page_size > self.ASSOCIATION_SMALL_PAGE_SIZE:
+                    self.association_page_size = self.ASSOCIATION_SMALL_PAGE_SIZE
+                else:
+                    raise PreparationError(
+                        "GitHub API could not return commit associations "
+                        "for a single commit with a reduced page size"
+                    ) from None
+                print(
+                    "GitHub commit association lookup reduced to "
+                    f"{self.association_batch_size} commits per query and "
+                    f"{self.association_page_size} PRs per page",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                attempt = 1
+                continue
+            if recovering:
+                print(
+                    f"GitHub commit association API responded on attempt {attempt}/3 "
+                    f"for {len(chunk)} commits "
+                    f"(page size {self.association_page_size})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            for alias, (sha, cursor) in chunk.items():
+                yield alias, sha, cursor, repository.get(alias)
+            start += len(chunk)
+            attempt = 1
+            recovering = False
+
+    def commit_associations(self, commits):
+        batch_size = self.ASSOCIATION_BATCH_SIZE
+        for start in range(0, len(commits), batch_size):
+            batch = commits[start : start + batch_size]
             associations = {sha: [] for sha in batch}
             pending = {f"c{index}": (sha, None) for index, sha in enumerate(batch)}
             for _ in range(1000):
-                declarations = ["$owner:String!", "$name:String!"]
-                variables = {"owner": owner, "name": name}
-                fields = []
-                for alias, (sha, cursor) in pending.items():
-                    declarations.extend(
-                        [f"${alias}:GitObjectID!", f"${alias}After:String"]
-                    )
-                    variables.update({alias: sha, alias + "After": cursor})
-                    fields.append(
-                        f"{alias}:object(oid:${alias}) "
-                        "{ ... on Commit { "
-                        f"associatedPullRequests(first:100,after:${alias}After) "
-                        "{ nodes { number merged baseRefName } "
-                        "pageInfo { hasNextPage endCursor } } } }"
-                    )
-                query = (
-                    f"query({','.join(declarations)}) "
-                    "{ repository(owner:$owner,name:$name) { "
-                    + " ".join(fields)
-                    + " } }"
-                )
-                result = self.api(
-                    "/graphql",
-                    method="POST",
-                    payload={
-                        "query": query,
-                        "variables": variables,
-                    },
-                )
-                require(
-                    isinstance(result, dict) and not result.get("errors"),
-                    "GitHub commit association query failed",
-                )
-                data = result.get("data")
-                repository = data.get("repository") if isinstance(data, dict) else None
-                require(
-                    isinstance(repository, dict) and repository,
-                    "GitHub commit association repository unavailable",
-                )
                 following = {}
-                for alias, (sha, cursor) in pending.items():
-                    commit = repository.get(alias)
+                for alias, sha, cursor, commit in self._association_results(pending):
                     connection = (
                         commit.get("associatedPullRequests")
                         if isinstance(commit, dict)
@@ -1337,6 +1435,12 @@ def preparation_input(git, gh, run_id, control_commit=None):
 
         if controls(control_commit) != controls(main):
             # The newer push has its own queued run with the updated workflow.
+            print(
+                "::notice::Release skipped because main has updated release "
+                "workflows, scripts, or settings; this run will not publish.",
+                file=sys.stderr,
+                flush=True,
+            )
             return None
     last = history[0] if history else None
     if last and last.get("tag_numbering"):
@@ -1495,10 +1599,18 @@ def initial_baseline_version(git, baseline, introduction, policy):
         introductory_policy is not None
         and introductory_policy["version"]["scheme"] == "chrome"
     )
+    baseline_policy = policy
+    if introductory_policy is not None and (
+        chrome_to_tauri or (
+            policy["version"].get("use_recorded_version_sources") is True
+            and introductory_policy["version"]["scheme"] == policy["version"]["scheme"]
+        )
+    ):
+        baseline_policy = introductory_policy
     version = read_version(
         git,
         baseline,
-        introductory_policy if chrome_to_tauri else policy,
+        baseline_policy,
         allow_missing=True,
         allow_legacy_prefix=baseline != introduction,
     )
@@ -2570,7 +2682,7 @@ TAURI_RETRY_MAX_AGE = 29 * 86400
 HOSTED_RUNNER_UNACQUIRED = (
     "The job was not acquired by Runner of type hosted even after multiple attempts"
 )
-TAURI_PLATFORMS = ["windows-x64", "windows-arm64", "macos-arm64"]
+TAURI_PLATFORMS = ["linux-x86_64", "windows-x64", "windows-arm64", "macos-arm64"]
 TAURI_RELEASE_PLATFORMS = ["macos-arm64"]
 REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 RELEASE_ALERT_BOT = "github-actions[bot]"
