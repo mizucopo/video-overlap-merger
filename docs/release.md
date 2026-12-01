@@ -157,7 +157,7 @@ copier update --trust --defaults --vcs-ref HEAD \
 
 ### Tauri 配布
 
-`tauri_release_targets` が、ビルドする native runner と、検証・公開する ZIP を決める。既定は Windows x64・Windows ARM64・macOS ARM64。たとえば、最初に Apple Silicon 版だけを配布する場合は、clean な専用 branch で次のように適用する。
+`tauri_release_targets` が、ビルドする native runner と、検証・公開する ZIP を決める。既定は Windows x64・Windows ARM64・macOS ARM64。Linux x86_64 も追加で選べる。たとえば、最初に Apple Silicon 版だけを配布する場合は、clean な専用 branch で次のように適用する。
 
 ```sh
 copier update --trust --defaults --vcs-ref HEAD \
@@ -166,7 +166,7 @@ copier update --trust --defaults --vcs-ref HEAD \
   -d tauri_distribution_smoke=true
 ```
 
-ZIP 名は `<repository>-<version>-<platform>.zip`。選択した ZIP がすべて揃い、整合性検査が成功してから公開する。`tauri_distribution_smoke=true` では、各 native runner が ZIP を別ディレクトリへ展開し、Windows の `.exe` または macOS の `.app` の実行ファイルを起動する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。既定ではこの起動検証は無効。
+ZIP 名は `<repository>-<version>-<platform>.zip`。選択した ZIP がすべて揃い、整合性検査が成功してから公開する。`tauri_distribution_smoke=true` では、各 native runner が ZIP を別ディレクトリへ展開し、Linux の ELF、Windows の `.exe`、macOS の `.app` の実行ファイルを起動する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。既定ではこの起動検証は無効。WebView の起動完了を検証する場合は [製品スクリプトを指定](native-distribution-configuration.md) する。
 
 採番時に元の run ID、リポジトリ名、対象 platform、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、選択された全 ZIP のアップロード完了を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付きタグから始まり、導入前のタグには遡らない。
 
@@ -175,6 +175,8 @@ ZIP 名は `<repository>-<version>-<platform>.zip`。選択した ZIP がすべ�
 GitHub の注釈でホストランナー未割当と確認でき、失敗したジョブが一つも実行を開始していない場合は、元 run の失敗ジョブと依存ジョブを一度だけ再実行する。元 run 全体のキャンセル、原因不明のジョブ停止、製品テストの失敗、公開済み Release は自動再実行の対象外。自動復旧後も公開未完了なら Issue を作る。手動復旧では Issue のリンクから元 run を開き、原因を確認して失敗ジョブを再実行する。
 
 ## 失敗と復旧
+
+採番前のコミットと PR の関連付け照会が HTTP 502・503・504 または通信タイムアウトになった場合は、1 秒、2 秒の間隔で最大 2 回再試行する。失敗が続く場合は問い合わせを小分けにする。一時障害が通算 12 回に達した場合や、最初の障害から追加照会を 100 回行っても必要な情報が揃わない場合は、採番前に停止する。ログには試行の結果を記録する。main に更新済みのワークフローなどがあり、採番前の古い run が公開を見送る場合は、見送りの理由を別のログに記録する。
 
 | 状態                               | 操作                                                                                                                                                                     |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
