@@ -1,6 +1,6 @@
 [package]
 name = "video-overlap-merger"
-version = "0.2.1"
+version = "0.2.2"
 description = "Video Overlap Merger"
 authors = ["\u307f\u305a"]
 edition = "2024"
