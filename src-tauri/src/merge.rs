@@ -1421,6 +1421,14 @@ mod tests {
             .collect()
     }
 
+    fn assert_export_length(exported: &ExportResult, expected: f64) {
+        let output = probe(&exported.path, 0).unwrap();
+        assert_eq!(exported.duration, output.duration);
+        // AAC padding can extend the container duration independently of the video.
+        let video_duration = packet_timeline(&output).unwrap().end;
+        assert!((video_duration - expected).abs() < 0.05, "{video_duration}");
+    }
+
     #[test]
     fn exports_lossless_with_separate_audio_selection_and_never_overwrites() {
         if check_tools().is_err() {
@@ -1445,7 +1453,7 @@ mod tests {
         );
         let output = work.path().join("combined.mkv");
         let exported = export(&videos, &plan, &choices, &output).unwrap();
-        assert!((exported.duration - 7.0).abs() < 0.05);
+        assert_export_length(&exported, 7.0);
         assert_eq!(exported.mode, ExportMode::Lossless);
         assert!((105..=115).contains(&tone_crossings(&output, 1.0)));
         assert!((215..=225).contains(&tone_crossings(&output, 4.0)));
@@ -1551,7 +1559,7 @@ mod tests {
         let output = work.path().join("three-sources.mkv");
         let exported = export(&videos, &plan, &choices, &output).unwrap();
         assert_eq!(exported.mode, ExportMode::Lossless);
-        assert!((exported.duration - 10.0).abs() < 0.05);
+        assert_export_length(&exported, 10.0);
         let mut expected = frame_hashes(&videos[0].path);
         expected.extend(frame_hashes(&videos[1].path).into_iter().skip(30));
         expected.extend(frame_hashes(&videos[2].path).into_iter().skip(10));
@@ -1580,7 +1588,7 @@ mod tests {
         );
         let output = work.path().join("seam.mkv");
         let exported = export(&videos, &seam, &choices, &output).unwrap();
-        assert!((exported.duration - 7.0).abs() < 0.05);
+        assert_export_length(&exported, 7.0);
         let frames = frame_hashes(&output);
         assert_eq!(frames.len(), 70);
         assert_eq!(frames[..60], frame_hashes(&videos[0].path));

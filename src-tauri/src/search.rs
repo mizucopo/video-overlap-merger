@@ -78,9 +78,16 @@ impl State {
 
 pub(crate) struct Search {
     database: PathBuf,
-    _lock: File,
+    lock: File,
     state: Mutex<State>,
     stop: AtomicBool,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        // On Unix, a child can briefly keep the descriptor open until exec.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Search {
@@ -106,7 +113,7 @@ impl Search {
         };
         Ok(Self {
             database,
-            _lock: lock,
+            lock,
             state: Mutex::new(State {
                 revision: 1,
                 phase,
