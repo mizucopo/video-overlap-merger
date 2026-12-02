@@ -1,4 +1,7 @@
-use crate::media::{Video, ffmpeg, ffprobe, input_options, passthrough_fps_option};
+use crate::archive::FileIdentity;
+use crate::media::{
+    Video, ffmpeg, ffprobe, input_options, interruptible_output, passthrough_fps_option, probe_with,
+};
 use crate::scan::Overlap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -6,6 +9,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+type RunCommand<'a> = dyn Fn(&mut Command) -> io::Result<Output> + 'a;
 
 const EPSILON: f64 = 0.000_01;
 const OVERLAP_CONFLICT: &str = "一致区間の対応が交差または重複しており、各動画の順序を保ったまま一度ずつ残せません。比較候補を見直してください。";
@@ -497,8 +502,8 @@ const PROFILE_FIELDS: &str = concat!(
     "sample_rate,channels,channel_layout,extradata_hash"
 );
 
-fn profile(video: &Video, index: usize) -> Result<serde_json::Value, String> {
-    let output = command_output(
+fn profile(video: &Video, index: usize, run: &RunCommand<'_>) -> Result<serde_json::Value, String> {
+    let output = checked_output(
         input_options(ffprobe().args(["-v", "error"]))
             .arg("-select_streams")
             .arg(index.to_string())
@@ -512,6 +517,7 @@ fn profile(video: &Video, index: usize) -> Result<serde_json::Value, String> {
                 "json",
             ])
             .arg(&video.path),
+        run,
     )?;
     let value: serde_json::Value =
         serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
@@ -565,8 +571,8 @@ struct PacketTimeline {
     end: f64,
 }
 
-fn packet_timeline(video: &Video) -> Result<PacketTimeline, String> {
-    let result = command_output(
+fn packet_timeline(video: &Video, run: &RunCommand<'_>) -> Result<PacketTimeline, String> {
+    let result = checked_output(
         input_options(ffprobe().args(["-v", "error"]))
             .arg("-select_streams")
             .arg(video.video_index.to_string())
@@ -579,6 +585,7 @@ fn packet_timeline(video: &Video) -> Result<PacketTimeline, String> {
                 "json",
             ])
             .arg(&video.path),
+        run,
     )?;
     let packets: Packets = serde_json::from_slice(&result.stdout)
         .map_err(|error| format!("{} のフレーム情報を読み取れません。{error}", video.name))?;
@@ -629,6 +636,7 @@ struct VideoPart<'a> {
 fn video_parts<'a>(
     clips: &[Clip<'a>],
     profiles: &HashMap<usize, serde_json::Value>,
+    run: &RunCommand<'_>,
 ) -> Result<Vec<VideoPart<'a>>, String> {
     let mut timelines = HashMap::new();
     let mut parts = Vec::new();
@@ -636,7 +644,7 @@ fn video_parts<'a>(
         let timeline = match timelines.entry(clip.video.id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(packet_timeline(clip.video)?)
+                entry.insert(packet_timeline(clip.video, run)?)
             }
         };
         let closest = |time: f64| {
@@ -745,6 +753,7 @@ fn prepare<'a>(
     videos: &'a [Video],
     plan: &Plan,
     choices: &[Choice],
+    run: &RunCommand<'_>,
 ) -> Result<Preparation<'a>, String> {
     if plan.ambiguous {
         return Err("動画の順序を並べ替えて確認してください。".into());
@@ -760,7 +769,7 @@ fn prepare<'a>(
     let mut profiles = HashMap::new();
     for clip in &video {
         if let std::collections::hash_map::Entry::Vacant(entry) = profiles.entry(clip.video.id) {
-            entry.insert(profile(clip.video, clip.video.video_index)?);
+            entry.insert(profile(clip.video, clip.video.video_index, run)?);
         }
     }
     let first = profiles
@@ -780,7 +789,7 @@ fn prepare<'a>(
             && let std::collections::hash_map::Entry::Vacant(entry) =
                 audio_profiles.entry(clip.video.id)
         {
-            entry.insert(profile(clip.video, index)?);
+            entry.insert(profile(clip.video, index, run)?);
         }
     }
     if let Some(first) = audio_profiles.values().next()
@@ -791,7 +800,7 @@ fn prepare<'a>(
         ));
     }
 
-    let parts = match video_parts(&video, &profiles) {
+    let parts = match video_parts(&video, &profiles, run) {
         Ok(parts) => parts,
         Err(reason) => return Ok(Preparation::Hold(reason)),
     };
@@ -821,7 +830,7 @@ pub(crate) fn analyze(
     plan: &Plan,
     choices: &[Choice],
 ) -> Result<ExportAssessment, String> {
-    match prepare(videos, plan, choices)? {
+    match prepare(videos, plan, choices, &Command::output)? {
         Preparation::Ready { assessment, .. } => Ok(assessment),
         Preparation::Hold(reason) => Ok(ExportAssessment {
             mode: ExportMode::Hold,
@@ -830,12 +839,52 @@ pub(crate) fn analyze(
     }
 }
 
-pub(crate) fn export(
+pub(crate) struct StagedExport {
+    working: tempfile::TempDir,
+    video: Video,
+    result: ExportResult,
+}
+
+impl StagedExport {
+    pub(crate) fn publish(self) -> Result<(ExportResult, Video), String> {
+        let Self {
+            working,
+            mut video,
+            result,
+        } = self;
+        publish(&video.path, &result.path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                "保存先に同名のファイルが存在します。".into()
+            } else {
+                format!("書き出しを保存先に配置できません。{error}")
+            }
+        })?;
+        // Publication or removal of the temporary hard link can update ctime.
+        drop(working);
+        video.path = result.path.clone();
+        video.name = video
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let identity = FileIdentity::read(&video.path)
+            .map_err(|error| format!("書き出した動画を確認できません。{error}"))?;
+        if !video.identity.same_file_after_move(&identity) {
+            return Err("書き出した動画が変更または置換されています。".into());
+        }
+        video.identity = identity;
+        Ok((result, video))
+    }
+}
+
+pub(crate) fn stage_export(
     videos: &[Video],
     plan: &Plan,
     choices: &[Choice],
     output: &Path,
-) -> Result<ExportResult, String> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<StagedExport, String> {
     if !output.is_absolute()
         || !output
             .extension()
@@ -849,7 +898,8 @@ pub(crate) fn export(
         Err(error) => return Err(format!("保存先を確認できません。{error}")),
     }
 
-    let (assessment, video, audio, h264) = match prepare(videos, plan, choices)? {
+    let run = |command: &mut Command| interruptible_output(command, stopped);
+    let (assessment, video, audio, h264) = match prepare(videos, plan, choices, &run)? {
         Preparation::Ready {
             assessment,
             video,
@@ -870,7 +920,7 @@ pub(crate) fn export(
         // each one to Annex B, preserving the headers of copied and encoded GOPs.
         let extension = if h264 { "mp4" } else { "mkv" };
         let name = format!("video-{index}.{extension}");
-        write_video_part(&part, &working.path().join(&name), h264)?;
+        write_video_part(&part, &working.path().join(&name), h264, &run)?;
         video_names.push((name, cursor));
         cursor += part.end - part.start;
     }
@@ -887,7 +937,7 @@ pub(crate) fn export(
             continue;
         };
         let name = format!("audio-{index}.mkv");
-        if let Some(delay) = write_audio_part(clip, stream, &working.path().join(&name))? {
+        if let Some(delay) = write_audio_part(clip, stream, &working.path().join(&name), &run)? {
             // The concat demuxer subtracts each part's start timestamp.
             audio_names.push((name, clip.output_start + delay));
         }
@@ -924,8 +974,9 @@ pub(crate) fn export(
             "matroska",
         ])
         .arg(&temporary_output);
-    command_output(&mut command)?;
-    let duration = verify_output(&temporary_output, plan.duration, gap_limit)?;
+    checked_output(&mut command, &run)?;
+    let duration = verify_output(&temporary_output, plan.duration, gap_limit, &run)?;
+    let video = probe_with(&temporary_output, 0, run)?;
     for video in videos
         .iter()
         .filter(|video| plan.ordered_ids.contains(&video.id))
@@ -940,21 +991,23 @@ pub(crate) fn export(
     fs::File::open(&temporary_output)
         .and_then(|file| file.sync_all())
         .map_err(|error| format!("書き出しを保存できません。{error}"))?;
-    publish(&temporary_output, output).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            "保存先に同名のファイルが存在します。".into()
-        } else {
-            format!("書き出しを保存先に配置できません。{error}")
-        }
-    })?;
-    Ok(ExportResult {
-        path: output.to_path_buf(),
-        mode: assessment.mode,
-        duration,
+    Ok(StagedExport {
+        working,
+        video,
+        result: ExportResult {
+            path: output.to_path_buf(),
+            mode: assessment.mode,
+            duration,
+        },
     })
 }
 
-fn write_video_part(part: &VideoPart<'_>, path: &Path, h264: bool) -> Result<(), String> {
+fn write_video_part(
+    part: &VideoPart<'_>,
+    path: &Path,
+    h264: bool,
+    run: &RunCommand<'_>,
+) -> Result<(), String> {
     let mut command = ffmpeg();
     input_options(command.args(["-v", "error", "-nostdin", "-xerror", "-n"]))
         .arg("-ss")
@@ -974,11 +1027,12 @@ fn write_video_part(part: &VideoPart<'_>, path: &Path, h264: bool) -> Result<(),
             .args(["-c:v", "copy", "-frames:v"])
             .arg(count.to_string());
     } else {
+        let fps_option = passthrough_fps_option(run).map_err(|error| error.to_string())?;
         command
             .arg("-t")
             .arg(timestamp(part.end - part.start))
             .args([
-                passthrough_fps_option(),
+                fps_option,
                 "passthrough",
                 "-c:v",
                 "libx264",
@@ -996,12 +1050,18 @@ fn write_video_part(part: &VideoPart<'_>, path: &Path, h264: bool) -> Result<(),
         command.args(["-video_track_timescale", "90000", "-f", "mp4"]);
     }
     command.arg(path);
-    command_output(&mut command)?;
+    checked_output(&mut command, run)?;
     Ok(())
 }
 
-fn write_audio_part(clip: &Clip<'_>, stream: usize, path: &Path) -> Result<Option<f64>, String> {
-    let result = input_options(ffmpeg().args([
+fn write_audio_part(
+    clip: &Clip<'_>,
+    stream: usize,
+    path: &Path,
+    run: &RunCommand<'_>,
+) -> Result<Option<f64>, String> {
+    let mut command = ffmpeg();
+    input_options(command.args([
         "-v",
         "error",
         "-nostdin",
@@ -1028,9 +1088,8 @@ fn write_audio_part(clip: &Clip<'_>, stream: usize, path: &Path) -> Result<Optio
         "-c:a",
         "copy",
     ])
-    .arg(path)
-    .output()
-    .map_err(|error| format!("FFmpeg を起動できません: {error}"))?;
+    .arg(path);
+    let result = run(&mut command).map_err(|error| format!("FFmpeg を起動できません: {error}"))?;
     if !result.status.success() {
         let error = String::from_utf8_lossy(&result.stderr);
         let no_packets = |line: &str| {
@@ -1049,11 +1108,11 @@ fn write_audio_part(clip: &Clip<'_>, stream: usize, path: &Path) -> Result<Optio
         }
         return Err(error.trim().to_owned());
     }
-    audio_start(path).map(Some)
+    audio_start(path, run).map(Some)
 }
 
-fn audio_start(path: &Path) -> Result<f64, String> {
-    let result = command_output(
+fn audio_start(path: &Path, run: &RunCommand<'_>) -> Result<f64, String> {
+    let result = checked_output(
         input_options(ffprobe().args(["-v", "error"]))
             .args([
                 "-select_streams",
@@ -1064,6 +1123,7 @@ fn audio_start(path: &Path) -> Result<f64, String> {
                 "default=noprint_wrappers=1:nokey=1",
             ])
             .arg(path),
+        run,
     )?;
     parse_time(std::str::from_utf8(&result.stdout).ok().map(str::trim))
         .map(|delay| delay.max(0.0))
@@ -1105,8 +1165,13 @@ fn write_manifest(
     Ok(path)
 }
 
-fn verify_output(path: &Path, expected: f64, tolerance: f64) -> Result<f64, String> {
-    let result = command_output(
+fn verify_output(
+    path: &Path,
+    expected: f64,
+    tolerance: f64,
+    run: &RunCommand<'_>,
+) -> Result<f64, String> {
+    let result = checked_output(
         ffprobe()
             .args([
                 "-v",
@@ -1119,6 +1184,7 @@ fn verify_output(path: &Path, expected: f64, tolerance: f64) -> Result<f64, Stri
                 "default=noprint_wrappers=1:nokey=1",
             ])
             .arg(path),
+        run,
     )?;
     let duration = parse_time(std::str::from_utf8(&result.stdout).ok().map(str::trim))
         .ok_or("結合版の長さを検証できません。")?;
@@ -1127,7 +1193,7 @@ fn verify_output(path: &Path, expected: f64, tolerance: f64) -> Result<f64, Stri
             "結合版の長さがプランと一致しません（{duration:.2} 秒 / {expected:.2} 秒）。"
         ));
     }
-    command_output(
+    checked_output(
         ffmpeg()
             .args([
                 "-v",
@@ -1140,6 +1206,7 @@ fn verify_output(path: &Path, expected: f64, tolerance: f64) -> Result<f64, Stri
             ])
             .arg(path)
             .args(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"]),
+        run,
     )?;
     Ok(duration)
 }
@@ -1185,7 +1252,11 @@ fn timestamp(seconds: f64) -> String {
 }
 
 fn command_output(command: &mut Command) -> Result<Output, String> {
-    let result = command.output().map_err(|error| {
+    checked_output(command, &Command::output)
+}
+
+fn checked_output(command: &mut Command, run: &RunCommand<'_>) -> Result<Output, String> {
+    let result = run(command).map_err(|error| {
         format!(
             "{} を起動できません。{error}",
             command.get_program().to_string_lossy()
@@ -1206,9 +1277,22 @@ fn command_output(command: &mut Command) -> Result<Output, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::FileIdentity;
     use crate::media::{check_tools, probe};
     use crate::scan::MatchKind;
+
+    fn export(
+        videos: &[Video],
+        plan: &Plan,
+        choices: &[Choice],
+        output: &Path,
+    ) -> Result<ExportResult, String> {
+        let staged = stage_export(videos, plan, choices, output, &|| false)?;
+        assert!(!output.exists());
+        let (result, video) = staged.publish()?;
+        assert_eq!(video.path, result.path);
+        video.identity.verify(&result.path).unwrap();
+        Ok(result)
+    }
 
     fn overlap(a: usize, b: usize, a_start: f64, b_start: f64, duration: f64) -> Overlap {
         Overlap {
@@ -1404,7 +1488,7 @@ mod tests {
                 .args([
                     "-map",
                     "0:v:0",
-                    passthrough_fps_option(),
+                    passthrough_fps_option(Command::output).unwrap(),
                     "passthrough",
                     "-f",
                     "framemd5",
@@ -1425,7 +1509,7 @@ mod tests {
         let output = probe(&exported.path, 0).unwrap();
         assert_eq!(exported.duration, output.duration);
         // AAC padding can extend the container duration independently of the video.
-        let video_duration = packet_timeline(&output).unwrap().end;
+        let video_duration = packet_timeline(&output, &Command::output).unwrap().end;
         assert!((video_duration - expected).abs() < 0.05, "{video_duration}");
     }
 
@@ -1468,6 +1552,50 @@ mod tests {
                 .iter()
                 .all(|video| video.identity.verify(&video.path).is_ok())
         );
+    }
+
+    #[test]
+    fn interrupted_export_removes_staged_output_and_preserves_sources() {
+        if check_tools().is_err() {
+            return;
+        }
+        let work = working_directory(&std::env::temp_dir()).unwrap();
+        let a = media(work.path(), 0, "128x96", 6, 10, 440);
+        let b = media(work.path(), 1, "128x96", 4, 10, 880);
+        let videos = [a, b];
+        let plan = plan(&videos, &[overlap(0, 1, 3.0, 0.0, 3.0)], &[0, 1], false).unwrap();
+        let choices = [Choice {
+            segment_id: 1,
+            video_id: Some(0),
+            audio_id: Some(0),
+        }];
+        let output = work.path().join("interrupted.mkv");
+        let saw_staged_output = std::cell::Cell::new(false);
+        let stopped = || {
+            let staged_output_exists = work
+                .path()
+                .read_dir()
+                .unwrap()
+                .any(|entry| entry.unwrap().path().join("output.mkv").is_file());
+            saw_staged_output.set(staged_output_exists);
+            staged_output_exists
+        };
+        assert!(stage_export(&videos, &plan, &choices, &output, &stopped).is_err());
+        assert!(saw_staged_output.get());
+        assert!(!output.exists());
+        assert_eq!(work.path().read_dir().unwrap().count(), 2);
+        assert!(
+            videos
+                .iter()
+                .all(|video| video.identity.verify(&video.path).is_ok())
+        );
+
+        let staged = stage_export(&videos, &plan, &choices, &output, &|| false).unwrap();
+        assert!(!output.exists());
+        fs::write(&output, b"existing output").unwrap();
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"existing output");
+        assert_eq!(work.path().read_dir().unwrap().count(), 3);
     }
 
     #[test]
@@ -1518,11 +1646,16 @@ mod tests {
         };
         let delayed = work.path().join("preserved-delay.mkv");
         export(&videos, &timeline, &mix(0), &delayed).unwrap();
-        assert!((audio_start(&delayed).unwrap() - audio_start(&path).unwrap()).abs() < 0.03);
+        assert!(
+            (audio_start(&delayed, &Command::output).unwrap()
+                - audio_start(&path, &Command::output).unwrap())
+            .abs()
+                < 0.03
+        );
 
         let joined = work.path().join("silent-first-part.mkv");
         export(&videos, &timeline, &mix(1), &joined).unwrap();
-        let joined_start = audio_start(&joined).unwrap();
+        let joined_start = audio_start(&joined, &Command::output).unwrap();
         assert!((joined_start - 1.0).abs() < 0.05, "{joined_start}");
         assert!((215..=225).contains(&tone_crossings(&joined, 1.5)));
         let preview = work.path().join("preview.mp4");

@@ -42,6 +42,7 @@ impl Phase {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     revision: u64,
+    running_attempt: Option<u64>,
     phase: Phase,
     stage: Stage,
     done: usize,
@@ -57,6 +58,7 @@ type View = (Phase, Option<Run>, ScanResult);
 
 struct State {
     revision: u64,
+    attempt: u64,
     phase: Phase,
     run: Option<Run>,
     message: Option<String>,
@@ -66,6 +68,10 @@ struct State {
 }
 
 impl State {
+    fn running_attempt(&self) -> Option<u64> {
+        (self.phase == Phase::Running).then_some(self.attempt)
+    }
+
     fn update(&mut self, phase: Phase, run: Option<Run>, result: ScanResult) {
         self.revision += 1;
         self.phase = phase;
@@ -116,6 +122,7 @@ impl Search {
             lock,
             state: Mutex::new(State {
                 revision: 1,
+                attempt: 0,
                 phase,
                 run,
                 message: None,
@@ -141,6 +148,7 @@ impl Search {
         let run = state.run.as_ref();
         Some(Snapshot {
             revision: state.revision,
+            running_attempt: state.running_attempt(),
             phase: state.phase,
             stage: run.map_or(Stage::Walking, |run| run.stage),
             done: run.map_or(0, |run| run.done),
@@ -213,6 +221,7 @@ impl Search {
         let run = store.start(folders, minimum, expected_mounts, nested_mounts)?;
         self.stop.store(false, Ordering::Relaxed);
         state.update(Phase::Running, Some(run.clone()), ScanResult::default());
+        state.attempt = state.revision;
         Ok(run)
     }
 
@@ -232,6 +241,7 @@ impl Search {
         state.message = None;
         state.retry_mount = false;
         state.revision += 1;
+        state.attempt = state.revision;
         Some(run)
     }
 
@@ -251,19 +261,29 @@ impl Search {
         self.resume_run(&mut state)
     }
 
-    pub(crate) fn pause(&self) -> Result<(), String> {
+    pub(crate) fn is_running(&self, attempt: u64) -> bool {
+        self.state().running_attempt() == Some(attempt)
+    }
+
+    pub(crate) fn pause(&self, attempt: Option<u64>) -> Result<bool, String> {
         let mut state = self.state();
+        if attempt.is_some() && attempt != state.running_attempt() {
+            return Ok(false);
+        }
         if state.phase != Phase::Running {
             return Err("一時停止できる検索はありません。".into());
         }
         self.stop.store(true, Ordering::Relaxed);
         state.phase = Phase::Pausing;
         state.revision += 1;
-        Ok(())
+        Ok(true)
     }
 
-    pub(crate) fn cancel(&self) -> Result<(), String> {
+    pub(crate) fn cancel(&self, attempt: Option<u64>) -> Result<bool, String> {
         let mut state = self.state();
+        if attempt.is_some() && attempt != state.running_attempt() {
+            return Ok(false);
+        }
         if matches!(
             state.phase,
             Phase::Idle | Phase::Complete | Phase::Cancelling
@@ -284,7 +304,7 @@ impl Search {
             let (phase, previous, result) = view;
             state.update(phase, previous, result);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn work(&self, mut run: Run) {
@@ -798,6 +818,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_dialog_can_only_stop_the_search_attempt_it_opened_for() {
+        if media::check_tools().is_err() {
+            return;
+        }
+        let app_data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let search = Search::open(app_data.path().join("search.sqlite3")).unwrap();
+        let run = search.start(&[folder.path().into()], 1.0, None).unwrap();
+        let first = search.snapshot(None).unwrap().running_attempt.unwrap();
+        assert!(search.pause(Some(first)).unwrap());
+        search.work(run);
+        assert!(search.snapshot(None).unwrap().phase == Phase::Paused);
+
+        let resumed = search.resume().unwrap();
+        let second = search.snapshot(None).unwrap().running_attempt.unwrap();
+        assert_ne!(second, first);
+        assert!(!search.cancel(Some(first)).unwrap());
+        assert!(!search.pause(Some(first)).unwrap());
+        assert!(search.is_running(second));
+        search.work(resumed);
+
+        assert!(!search.cancel(Some(second)).unwrap());
+        assert!(search.snapshot(None).unwrap().phase == Phase::Complete);
+    }
+
+    #[test]
     fn opens_paused_and_preserves_the_previous_empty_result_on_cancel() {
         if media::check_tools().is_err() {
             return;
@@ -817,7 +863,7 @@ mod tests {
 
         let pending = search.start(&folders, 2.0, None).unwrap();
         assert!(search.complete_result().is_err());
-        search.pause().unwrap();
+        search.pause(None).unwrap();
         search.work(pending);
         drop(search);
 
@@ -826,14 +872,14 @@ mod tests {
         assert!(paused.phase == Phase::Paused);
         assert_eq!(paused.minimum, Some(2.0));
         assert!(reopened.snapshot(Some(paused.revision)).is_none());
-        reopened.cancel().unwrap();
+        reopened.cancel(None).unwrap();
         let restored = reopened.snapshot(None).unwrap();
         assert!(restored.phase == Phase::Complete);
         assert_eq!(restored.completed_at, complete.completed_at);
         assert_eq!(restored.minimum, complete.minimum);
 
         reopened.start(&folders, 3.0, None).unwrap();
-        reopened.cancel().unwrap();
+        reopened.cancel(None).unwrap();
         assert!(reopened.snapshot(None).unwrap().phase == Phase::Cancelling);
         drop(reopened);
         let restored = Search::open(database).unwrap().snapshot(None).unwrap();
