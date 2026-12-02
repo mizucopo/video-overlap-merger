@@ -18,6 +18,7 @@ type ElementConstructor<T extends Element> = new () => T;
 type Mode = "lossless" | "seams" | "hold";
 type Assessment = { mode: Mode; reason: string };
 type ExportResult = { path: string; mode: Mode; duration: number };
+type PreviewContent = string | ArrayBuffer | number[];
 type QuarantineItem = { id: string; original: string; retained: string; available: boolean };
 type Organization =
   | { kind: "trashed" }
@@ -448,17 +449,28 @@ async function controlSearch(command: SearchCommand, args?: { minimum: number })
   }
 }
 
-function unload(element: HTMLVideoElement): void {
-  element.removeAttribute("src");
-  element.load();
+function setPreview(element: HTMLVideoElement, preview?: PreviewContent): void {
+  const previous = element.getAttribute("src");
+  if (preview === undefined) {
+    element.removeAttribute("src");
+    element.load();
+  } else if (typeof preview === "string") {
+    element.src = convertFileSrc(preview);
+  } else {
+    const bytes = Array.isArray(preview) ? Uint8Array.from(preview) : preview;
+    element.src = URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
+  }
+  if (previous?.startsWith("blob:")) {
+    URL.revokeObjectURL(previous);
+  }
 }
 
 function setPair(index: number, keepPlayback = false): void {
   state.pair = index;
   if (!keepPlayback) {
     input("preview-offset").value = "0";
-    unload(player("left-video"));
-    unload(player("right-video"));
+    setPreview(player("left-video"));
+    setPreview(player("right-video"));
   }
   const pair = state.group?.pairs[index];
   if (!pair) {
@@ -818,21 +830,25 @@ async function loadComparison(): Promise<void> {
   }
   const start = offset("preview-offset", pair.duration);
   const duration = pair.duration - start;
-  const left = await invoke<string>("preview_source", {
+  const left = await invoke<PreviewContent>("preview_source", {
     id: pair.a,
     start: pair.aStart + start,
     duration,
   });
   const stillSelected = () => samePair(pair, state.group?.pairs[state.pair]);
   const right = stillSelected()
-    ? await invoke<string>("preview_source", { id: pair.b, start: pair.bStart + start, duration })
+    ? await invoke<PreviewContent>("preview_source", {
+        id: pair.b,
+        start: pair.bStart + start,
+        duration,
+      })
     : null;
   if (right === null || !stillSelected()) {
     status("候補が更新されました。再生する一致区間を選んでください。");
     return;
   }
-  player("left-video").src = convertFileSrc(left);
-  player("right-video").src = convertFileSrc(right);
+  setPreview(player("left-video"), left);
+  setPreview(player("right-video"), right);
   status("左右の動画を再生して比較できます。");
 }
 
@@ -1033,7 +1049,7 @@ click("export", "動画を書き出しています…", async () => {
   state.confirmed = false;
   state.outputPlayed = false;
   const output = player("output-video");
-  unload(output);
+  setPreview(output);
   output.hidden = true;
   input("output-offset").value = "0";
   renderCompleted();
@@ -1046,8 +1062,8 @@ click("load-output", "書き出し結果のプレビューを準備中…", asyn
   }
   const output = player("output-video");
   const start = offset("output-offset", state.completed.duration);
-  const path = await invoke<string>("preview_output", { start });
-  output.src = convertFileSrc(path);
+  const preview = await invoke<PreviewContent>("preview_output", { start });
+  setPreview(output, preview);
   output.hidden = false;
   status("書き出し結果を再生できます。");
 });

@@ -1,4 +1,4 @@
-use crate::media::{Video, ffmpeg, ffprobe, input_options};
+use crate::media::{Video, ffmpeg, ffprobe, input_options, passthrough_fps_option};
 use crate::scan::Overlap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -494,7 +494,7 @@ fn chosen_clips<'a>(
 const PROFILE_FIELDS: &str = concat!(
     "stream=codec_name,profile,level,width,height,pix_fmt,",
     "sample_aspect_ratio,field_order,color_range,color_space,color_transfer,color_primaries,",
-    "sample_rate,channels,channel_layout,extradata_hash:stream_side_data=rotation"
+    "sample_rate,channels,channel_layout,extradata_hash"
 );
 
 fn profile(video: &Video, index: usize) -> Result<serde_json::Value, String> {
@@ -525,6 +525,19 @@ fn profile(video: &Video, index: usize) -> Result<serde_json::Value, String> {
     // They can change on a remux without changing the compressed media.
     profile.remove("tags");
     profile.remove("disposition");
+    // ffprobe 4.4 has no stream_side_data selector. Keep the same rotation
+    // comparison by selecting the field from the nested stream data here.
+    if let Some(side_data) = profile
+        .get_mut("side_data_list")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in side_data
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            item.retain(|key, _| key == "rotation");
+        }
+    }
     Ok(serde_json::Value::Object(profile))
 }
 
@@ -965,7 +978,7 @@ fn write_video_part(part: &VideoPart<'_>, path: &Path, h264: bool) -> Result<(),
             .arg("-t")
             .arg(timestamp(part.end - part.start))
             .args([
-                "-fps_mode",
+                passthrough_fps_option(),
                 "passthrough",
                 "-c:v",
                 "libx264",
@@ -1021,8 +1034,10 @@ fn write_audio_part(clip: &Clip<'_>, stream: usize, path: &Path) -> Result<Optio
     if !result.status.success() {
         let error = String::from_utf8_lossy(&result.stderr);
         let no_packets = |line: &str| {
-            line.contains("Output file is empty, nothing was encoded")
-                || line.contains("Nothing was written into output file, because at least one of its streams received no packets.")
+            line == "Empty output"
+                || line.contains("Output file is empty, nothing was encoded")
+                || (line.contains("Nothing was written into output file")
+                    && line.ends_with(", because at least one of its streams received no packets."))
         };
         if error.lines().any(no_packets)
             && error
@@ -1389,7 +1404,7 @@ mod tests {
                 .args([
                     "-map",
                     "0:v:0",
-                    "-fps_mode",
+                    passthrough_fps_option(),
                     "passthrough",
                     "-f",
                     "framemd5",
@@ -1404,6 +1419,14 @@ mod tests {
             .filter_map(|line| line.rsplit_once(','))
             .map(|(_, hash)| hash.trim().to_owned())
             .collect()
+    }
+
+    fn assert_export_length(exported: &ExportResult, expected: f64) {
+        let output = probe(&exported.path, 0).unwrap();
+        assert_eq!(exported.duration, output.duration);
+        // AAC padding can extend the container duration independently of the video.
+        let video_duration = packet_timeline(&output).unwrap().end;
+        assert!((video_duration - expected).abs() < 0.05, "{video_duration}");
     }
 
     #[test]
@@ -1430,7 +1453,7 @@ mod tests {
         );
         let output = work.path().join("combined.mkv");
         let exported = export(&videos, &plan, &choices, &output).unwrap();
-        assert!((exported.duration - 7.0).abs() < 0.05);
+        assert_export_length(&exported, 7.0);
         assert_eq!(exported.mode, ExportMode::Lossless);
         assert!((105..=115).contains(&tone_crossings(&output, 1.0)));
         assert!((215..=225).contains(&tone_crossings(&output, 4.0)));
@@ -1536,7 +1559,7 @@ mod tests {
         let output = work.path().join("three-sources.mkv");
         let exported = export(&videos, &plan, &choices, &output).unwrap();
         assert_eq!(exported.mode, ExportMode::Lossless);
-        assert!((exported.duration - 10.0).abs() < 0.05);
+        assert_export_length(&exported, 10.0);
         let mut expected = frame_hashes(&videos[0].path);
         expected.extend(frame_hashes(&videos[1].path).into_iter().skip(30));
         expected.extend(frame_hashes(&videos[2].path).into_iter().skip(10));
@@ -1565,7 +1588,7 @@ mod tests {
         );
         let output = work.path().join("seam.mkv");
         let exported = export(&videos, &seam, &choices, &output).unwrap();
-        assert!((exported.duration - 7.0).abs() < 0.05);
+        assert_export_length(&exported, 7.0);
         let frames = frame_hashes(&output);
         assert_eq!(frames.len(), 70);
         assert_eq!(frames[..60], frame_hashes(&videos[0].path));

@@ -2,6 +2,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::OnceLock,
     thread,
     time::Duration,
 };
@@ -57,11 +58,14 @@ struct Disposition {
 }
 
 fn executable(name: &str) -> Command {
+    #[cfg(target_os = "macos")]
     let binary = ["/opt/homebrew/bin", "/usr/local/bin"]
         .into_iter()
         .map(|directory| Path::new(directory).join(name))
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(name));
+    #[cfg(not(target_os = "macos"))]
+    let binary = name;
     let mut command = Command::new(binary);
     command.stdin(Stdio::null());
     command
@@ -73,6 +77,27 @@ pub(crate) fn ffmpeg() -> Command {
 
 pub(crate) fn ffprobe() -> Command {
     executable("ffprobe")
+}
+
+pub(crate) fn passthrough_fps_option() -> &'static str {
+    static OPTION: OnceLock<&str> = OnceLock::new();
+    OPTION.get_or_init(|| {
+        // FFmpeg 4.4 uses -vsync. Current releases use -fps_mode.
+        let requires_vsync = ffmpeg()
+            .args(["-hide_banner", "-h", "long"])
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && !String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.starts_with("-fps_mode"))
+            });
+        if requires_vsync {
+            "-vsync"
+        } else {
+            "-fps_mode"
+        }
+    })
 }
 
 pub(crate) fn input_options(command: &mut Command) -> &mut Command {
@@ -92,9 +117,12 @@ pub(crate) fn check_tools() -> Result<(), String> {
             .output()
             .is_ok_and(|output| output.status.success())
         {
-            return Err(format!(
-                "{name} を起動できません。Homebrew で brew install ffmpeg を実行してください。"
-            ));
+            let instructions = if cfg!(target_os = "macos") {
+                "Homebrew で brew install ffmpeg を実行してください。"
+            } else {
+                "FFmpeg と ffprobe をインストールし、PATH に追加してください。"
+            };
+            return Err(format!("{name} を起動できません。{instructions}"));
         }
     }
     Ok(())
