@@ -79,25 +79,31 @@ pub(crate) fn ffprobe() -> Command {
     executable("ffprobe")
 }
 
-pub(crate) fn passthrough_fps_option() -> &'static str {
+pub(crate) fn passthrough_fps_option(
+    run: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> io::Result<&'static str> {
     static OPTION: OnceLock<&str> = OnceLock::new();
-    OPTION.get_or_init(|| {
-        // FFmpeg 4.4 uses -vsync. Current releases use -fps_mode.
-        let requires_vsync = ffmpeg()
-            .args(["-hide_banner", "-h", "long"])
-            .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && !String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.starts_with("-fps_mode"))
-            });
+    if let Some(option) = OPTION.get() {
+        return Ok(option);
+    }
+    // FFmpeg 4.4 uses -vsync. Current releases use -fps_mode.
+    let requires_vsync = match run(ffmpeg().args(["-hide_banner", "-h", "long"])) {
+        Ok(output) => {
+            output.status.success()
+                && !String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.starts_with("-fps_mode"))
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+        Err(_) => false,
+    };
+    Ok(OPTION.get_or_init(|| {
         if requires_vsync {
             "-vsync"
         } else {
             "-fps_mode"
         }
-    })
+    }))
 }
 
 pub(crate) fn input_options(command: &mut Command) -> &mut Command {
@@ -157,13 +163,13 @@ fn frame_rate(value: &str) -> Option<f64> {
 
 pub(crate) fn wait_interruptible(
     child: &mut Child,
-    stopped: &impl Fn() -> bool,
+    stopped: &dyn Fn() -> bool,
 ) -> io::Result<ExitStatus> {
     let result = loop {
         if stopped() {
             break Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "検索を停止しています。",
+                "処理を停止しています。",
             ));
         }
         match child.try_wait() {
@@ -178,7 +184,13 @@ pub(crate) fn wait_interruptible(
     result
 }
 
-fn interruptible_output(command: &mut Command, stopped: &impl Fn() -> bool) -> io::Result<Output> {
+pub(crate) fn interruptible_output(
+    command: &mut Command,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Output> {
+    if stopped() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -207,6 +219,7 @@ fn interruptible_output(command: &mut Command, stopped: &impl Fn() -> bool) -> i
     })
 }
 
+#[cfg(test)]
 pub(crate) fn probe(path: &Path, id: usize) -> Result<Video, String> {
     probe_with(path, id, Command::output)
 }
@@ -217,7 +230,7 @@ pub(crate) fn probe_for_search(path: &Path, stopped: &impl Fn() -> bool) -> Resu
     })
 }
 
-fn probe_with(
+pub(crate) fn probe_with(
     path: &Path,
     id: usize,
     get_output: impl FnOnce(&mut Command) -> io::Result<Output>,
@@ -334,4 +347,15 @@ pub(crate) fn preview(
         .identity
         .verify(&video.path)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn interruptible_output_stops_running_process() {
+    let started = std::time::Instant::now();
+    let checked_before_spawn = std::cell::Cell::new(false);
+    let stopped = || checked_before_spawn.replace(true);
+    let error = interruptible_output(Command::new("sleep").arg("30"), &stopped).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

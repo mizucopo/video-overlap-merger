@@ -1,6 +1,8 @@
 mod archive;
 mod media;
 mod merge;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod operation_dialog;
 mod scan;
 mod search;
 mod search_store;
@@ -9,7 +11,10 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +22,8 @@ use std::{
 use archive::{Organization, QuarantinedItem};
 use media::Video;
 use merge::{Choice, ExportAssessment, ExportResult, Plan};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use operation_dialog::{Action, Operation};
 use scan::ScanResult;
 use search::{Search, Snapshot};
 use serde::Deserialize;
@@ -52,6 +59,28 @@ struct CompletedExport {
     previewed: bool,
     confirmed: bool,
 }
+
+#[derive(Default)]
+struct ExportJob(AtomicU8);
+
+impl ExportJob {
+    const RUNNING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const FINISHING: u8 = 2;
+
+    fn is(&self, phase: u8) -> bool {
+        self.0.load(Ordering::Relaxed) == phase
+    }
+
+    fn finish_as(&self, phase: u8) -> bool {
+        self.0
+            .compare_exchange(Self::RUNNING, phase, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+#[derive(Default)]
+struct ExportSlot(Mutex<Option<Arc<ExportJob>>>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,14 +184,56 @@ async fn search_resume(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn search_pause(app: AppHandle) -> Result<(), String> {
-    get_search(&app)?.pause()
+    get_search(&app)?.pause(None).map(|_| ())
 }
 
 #[tauri::command]
 async fn search_cancel(app: AppHandle) -> Result<(), String> {
-    spawn_blocking(move || get_search(&app)?.cancel())
+    spawn_blocking(move || get_search(&app)?.cancel(None).map(|_| ()))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tauri::command]
+async fn show_operation_dialog(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    search_attempt: Option<u64>,
+) -> Result<bool, String> {
+    if let Some(attempt) = search_attempt {
+        let search = get_search(&app)?;
+        let active = Arc::clone(&search);
+        let action = operation_dialog::choose(
+            window,
+            Operation::Search,
+            move || active.is_running(attempt),
+            |_| true,
+        )
+        .await?;
+        return spawn_blocking(move || match action {
+            Some(Action::Pause) => search.pause(Some(attempt)),
+            Some(Action::Cancel) => search.cancel(Some(attempt)),
+            None => Ok(false),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    let slot = app.state::<ExportSlot>();
+    let job = slot.0.lock().map_err(|error| error.to_string())?.clone();
+    if let Some(job) = job {
+        let active = Arc::clone(&job);
+        let action = operation_dialog::choose(
+            window,
+            Operation::Export,
+            move || active.is(ExportJob::RUNNING),
+            move |action| matches!(action, Action::Cancel) && job.finish_as(ExportJob::CANCELLED),
+        )
+        .await?;
+        return Ok(action.is_some());
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -275,40 +346,75 @@ async fn write_export(
     choices: Vec<Choice>,
     basis_id: usize,
     name: String,
-) -> Result<ExportResult, String> {
-    with_session(app, move |app, session| {
-        let output_name = output_name(&name)?;
-        let (scan, prepared) = prepared(app, session)?;
-        if !prepared.source_ids.contains(&basis_id) {
-            return Err("基準動画は結合候補から選択してください。".into());
+) -> Result<Option<ExportResult>, String> {
+    let slot = app.state::<ExportSlot>();
+    let job = {
+        let mut active = slot.0.lock().map_err(|error| error.to_string())?;
+        if active.is_some() {
+            return Err("書き出しはすでに実行中です。".into());
         }
-        let parent = session
-            .destination
-            .as_deref()
-            .unwrap_or(default_destination(&scan, basis_id)?);
-        let destination = directory(parent)?.join(output_name);
-        let originals = prepared
-            .source_ids
-            .iter()
-            .map(|id| {
-                let video = source(&scan, *id)?;
-                video.identity.verify(&video.path).map_err(|error| {
-                    format!("元動画の状態が変わりました。{}: {error}", video.name)
-                })?;
-                Ok((*id, video.clone()))
-            })
-            .collect::<Result<HashMap<_, _>, String>>()?;
-        let result = merge::export(&scan.videos, &prepared.plan, &choices, &destination)?;
-        let output = media::probe(&destination, 0)?;
+        Arc::clone(active.insert(Arc::new(ExportJob::default())))
+    };
+    let result = with_session(app.clone(), move |app, session| {
+        let staged = stage_export(app, session, choices, basis_id, &name, &job);
+        // Cancellation and the decision to publish are mutually exclusive.
+        if !job.finish_as(ExportJob::FINISHING) {
+            session.completed = None;
+            return Ok(None);
+        }
+        let (staged, originals) = staged?;
+        let (result, output) = staged.publish()?;
         session.completed = Some(CompletedExport {
             output,
             originals,
             previewed: false,
             confirmed: false,
         });
-        Ok(result)
+        Ok(Some(result))
     })
-    .await
+    .await;
+    *slot.0.lock().map_err(|error| error.to_string())? = None;
+    result
+}
+
+fn stage_export(
+    app: &AppHandle,
+    session: &Session,
+    choices: Vec<Choice>,
+    basis_id: usize,
+    name: &str,
+    job: &ExportJob,
+) -> Result<(merge::StagedExport, HashMap<usize, Video>), String> {
+    let output_name = output_name(name)?;
+    let (scan, prepared) = prepared(app, session)?;
+    if !prepared.source_ids.contains(&basis_id) {
+        return Err("基準動画は結合候補から選択してください。".into());
+    }
+    let parent = session
+        .destination
+        .as_deref()
+        .unwrap_or(default_destination(&scan, basis_id)?);
+    let destination = directory(parent)?.join(output_name);
+    let originals = prepared
+        .source_ids
+        .iter()
+        .map(|id| {
+            let video = source(&scan, *id)?;
+            video
+                .identity
+                .verify(&video.path)
+                .map_err(|error| format!("元動画の状態が変わりました。{}: {error}", video.name))?;
+            Ok((*id, video.clone()))
+        })
+        .collect::<Result<HashMap<_, _>, String>>()?;
+    let staged = merge::stage_export(
+        &scan.videos,
+        &prepared.plan,
+        &choices,
+        &destination,
+        &|| job.is(ExportJob::CANCELLED),
+    )?;
+    Ok((staged, originals))
 }
 
 #[cfg(target_os = "linux")]
@@ -503,6 +609,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(Session::default()))
+        .manage(ExportSlot::default())
         .setup(|app| {
             let search = archive_root(app.handle())
                 .and_then(|path| Search::open(path.join("search.sqlite3")))
@@ -541,6 +648,8 @@ pub fn run() {
             search_resume,
             search_pause,
             search_cancel,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            show_operation_dialog,
             prepare_plan,
             pick_destination,
             reset_destination,
@@ -560,7 +669,18 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::output_name;
+    use super::{ExportJob, output_name};
+
+    #[test]
+    fn cancellation_and_final_publication_exclude_each_other() {
+        let cancelled = ExportJob::default();
+        assert!(cancelled.finish_as(ExportJob::CANCELLED));
+        assert!(!cancelled.finish_as(ExportJob::FINISHING));
+
+        let finishing = ExportJob::default();
+        assert!(finishing.finish_as(ExportJob::FINISHING));
+        assert!(!finishing.finish_as(ExportJob::CANCELLED));
+    }
 
     #[test]
     fn output_filename_is_a_single_matroska_basename() {

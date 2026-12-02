@@ -29,6 +29,7 @@ type SearchPhase =
 type SearchStage = "walking" | "analyzing" | "comparing";
 type SearchSnapshot = {
   revision: number;
+  runningAttempt: number | null;
   phase: SearchPhase;
   stage: SearchStage;
   done: number;
@@ -105,6 +106,9 @@ let searchCommandRunning = false;
 let searchUnavailable = false;
 let searchRead = Promise.resolve();
 let prepareWhenReady = false;
+let exportWriting = false;
+let operationDialogOpen = false;
+let escapeTarget: number | "export" | null = null;
 
 function isPending(phase: SearchPhase | undefined): boolean {
   return phase !== undefined && phase !== "idle" && phase !== "complete";
@@ -130,7 +134,7 @@ function errorMessage(error: unknown): string {
 }
 
 async function run(message: string, action: () => Promise<void>): Promise<void> {
-  if (state.busy || searchCommandRunning) {
+  if (state.busy || searchCommandRunning || operationDialogOpen) {
     return;
   }
   state.busy = true;
@@ -419,6 +423,7 @@ async function controlSearch(command: SearchCommand, args?: { minimum: number })
   const stopping = cancelling || command === "search_pause";
   if (
     searchControlsBlocked() ||
+    operationDialogOpen ||
     (state.busy && !stopping) ||
     (cancelling && required("confirm-dialog", HTMLDialogElement).open)
   ) {
@@ -445,6 +450,34 @@ async function controlSearch(command: SearchCommand, args?: { minimum: number })
   } finally {
     searchCommandRunning = false;
     updateActions();
+    prepareCompletedSelection();
+  }
+}
+
+function interruptibleOperation(): number | "export" | null {
+  if (operationDialogOpen || required("confirm-dialog", HTMLDialogElement).open) {
+    return null;
+  }
+  if (exportWriting) {
+    return "export";
+  }
+  return state.busy || searchControlsBlocked() ? null : (searchSnapshot?.runningAttempt ?? null);
+}
+
+async function showOperationDialog(target: number | "export"): Promise<void> {
+  operationDialogOpen = true;
+  try {
+    const changed = await invoke<boolean>("show_operation_dialog", {
+      searchAttempt: target === "export" ? null : target,
+    });
+    if (changed && target !== "export") {
+      status("");
+      await refreshSearch();
+    }
+  } catch (error) {
+    status(errorMessage(error), true);
+  } finally {
+    operationDialogOpen = false;
     prepareCompletedSelection();
   }
 }
@@ -584,7 +617,7 @@ function resetPlan(): void {
 }
 
 function prepareCompletedSelection(): void {
-  if (prepareWhenReady && !state.busy && searchIsComplete()) {
+  if (prepareWhenReady && !state.busy && !operationDialogOpen && searchIsComplete()) {
     prepareWhenReady = false;
     void run("結合タイムラインを計算中…", () => prepare(false));
   }
@@ -1039,13 +1072,19 @@ click("assess", "書き出し方法を判定中…", async () => {
   status("書き出し方法を確認できます。");
 });
 click("export", "動画を書き出しています…", async () => {
-  const completed = await invoke<ExportResult>("write_export", {
-    choices: selection(),
-    basisId: Number(select("basis").value),
-    name: input("filename").value,
-  });
+  exportWriting = true;
+  let completed: ExportResult | null;
+  try {
+    completed = await invoke<ExportResult | null>("write_export", {
+      choices: selection(),
+      basisId: Number(select("basis").value),
+      name: input("filename").value,
+    });
+  } finally {
+    exportWriting = false;
+  }
   state.completed = completed;
-  state.originals = state.group?.videos.slice() ?? [];
+  state.originals = completed ? (state.group?.videos.slice() ?? []) : [];
   state.confirmed = false;
   state.outputPlayed = false;
   const output = player("output-video");
@@ -1053,6 +1092,10 @@ click("export", "動画を書き出しています…", async () => {
   output.hidden = true;
   input("output-offset").value = "0";
   renderCompleted();
+  if (!completed) {
+    status("書き出しを中止しました。");
+    return;
+  }
   html("completed").scrollIntoView({ block: "nearest" });
   status("書き出しが完了しました。結果をプレビューできます。");
 });
@@ -1086,6 +1129,33 @@ for (const id of ["left-video", "right-video", "output-video"]) {
 }
 input("dialog-typed").addEventListener("input", () => {
   button("dialog-accept").disabled = input("dialog-typed").value !== "完全削除";
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.isComposing) {
+    return;
+  }
+  const target = interruptibleOperation();
+  if (!event.repeat) {
+    escapeTarget = target;
+  }
+  if (target !== null) {
+    event.preventDefault();
+  }
+});
+window.addEventListener("keyup", (event) => {
+  if (event.key !== "Escape") {
+    return;
+  }
+  const target = escapeTarget;
+  escapeTarget = null;
+  // Open after release so the key that opened the native dialog cannot dismiss it.
+  if (target !== null && target === interruptibleOperation()) {
+    event.preventDefault();
+    void showOperationDialog(target);
+  }
+});
+window.addEventListener("blur", () => {
+  escapeTarget = null;
 });
 required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) => {
   if ((event.currentTarget as HTMLDetailsElement).open) {

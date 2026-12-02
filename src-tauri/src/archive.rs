@@ -86,6 +86,15 @@ impl FileIdentity {
         }
         Ok(())
     }
+
+    pub(crate) fn same_file_after_move(&self, other: &Self) -> bool {
+        // A rename or link/unlink can update the inode's change timestamp.
+        self.device == other.device
+            && self.inode == other.inode
+            && self.size == other.size
+            && self.modified == other.modified
+            && self.created == other.created
+    }
 }
 
 #[derive(Serialize)]
