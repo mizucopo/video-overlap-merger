@@ -1,10 +1,10 @@
 # Video Overlap Merger
 
-指定フォルダの動画を比較し、重複区間を一度だけ残しながら、各動画の固有区間を 1 本にまとめる macOS アプリです。
+指定フォルダの動画を比較し、重複区間を一度だけ残しながら、各動画の固有区間を 1 本にまとめる macOS・Linux アプリです。
 
 ## 配布版を使う
 
-配布版は Apple Silicon 搭載 Mac 向けです。
+### macOS（Apple Silicon）
 
 1. Homebrew で `brew install ffmpeg` を実行し、FFmpeg と ffprobe をインストールします。
 2. GitHub Releases の Assets から `video-overlap-merger-<バージョン>-macos-arm64.zip` をダウンロードします。 [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest)
@@ -12,7 +12,19 @@
 
 配布版はアドホック署名です。macOS が初回起動時に確認を求める場合は、Apple の案内を参照してください。 [Mac でアプリを安全に開く](https://support.apple.com/en-us/102445)
 
-## 開発環境での起動
+### Linux（x86_64）
+
+Ubuntu 22.04 x86_64 でビルドしています。デスクトップ環境に WebKitGTK 4.1、GTK 3、libxdo、FFmpeg と ffprobe が必要です。WebKitGTK でプレビューの H.264 映像と AAC 音声を再生するため、GStreamer のプラグインもインストールします。
+
+```sh
+sudo apt update
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 ffmpeg \
+  gstreamer1.0-plugins-good gstreamer1.0-libav unzip
+```
+
+GitHub Releases の Assets から `video-overlap-merger-<バージョン>-linux-x86_64.zip` をダウンロードし、展開したディレクトリで `./video-overlap-merger` を実行します。ZIP には実行ファイルと依存ライブラリのライセンス文書が入っています。FFmpeg と ffprobe は `PATH` から探します。 [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest)
+
+## macOS での開発・起動
 
 Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg が必要です。Apple Silicon と Intel の Homebrew の標準パス、および `PATH` から `ffmpeg` と `ffprobe` を探します。
 
@@ -41,13 +53,13 @@ npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
 2. 候補を選び、比較プレビューとタイムラインで一致区間を確認します。プレビューは指定位置から最大 30 秒ずつ読み込めます。一致していない候補は「この一致区間を結合に使う」を外します。順序が曖昧なら並べ替えて確定します。
 3. タイムラインで区間を選ぶと、映像と音声のソースをそれぞれ指定できます。映像は解像度とビットレートをもとに推奨します。音声の差がある区間は聴き比べ、すべての対象区間で音声を選びます。
 4. 基準動画、保存先、ファイル名を確認し、「方式を確認」を実行します。既定の保存先は基準動画のフォルダです。出力は Matroska（`.mkv`）です。再エンコードなしを優先し、一部の H.264 ではつなぎ目だけ再エンコードします。映像・音声の形式や切断位置の組み合わせによって全編の再エンコードが必要な場合は理由を表示して保留します。既存ファイルは上書きしません。
-5. 書き出した結果を再生し、「プレビューを確認した」を押すと元動画を 1 本ずつゴミ箱に移せます。NAS でゴミ箱が使えない場合は、同じ共有内への退避を別途確認します。「退避済み動画」から復元でき、完全削除には専用の確認操作が必要です。
+5. macOS では、書き出した結果を再生し、「プレビューを確認した」を押すと元動画を 1 本ずつゴミ箱に移せます。NAS でゴミ箱が使えない場合は、同じ共有内への退避を別途確認します。「退避済み動画」から復元でき、完全削除には専用の確認操作が必要です。
 
 画面下部のステータスバーでフォルダ走査、動画解析、重複比較の進み具合を確認できます。見つかった候補は検索中もプレビューできます。結合と元動画の整理は検索完了後に行えます。
 
 「一時停止」で進捗を保存し、「再開」から続けられます。アプリを開き直すと途中経過または前回の完了結果が表示され、検索は手動で開始できます。「中止」を確定すると今回の途中経過を破棄し、前回の完了結果があれば表示に戻ります。「再検索」ではフォルダを確認し、変更されていない解析と比較を再利用します。
 
-検索データは Mac 本体の `~/Library/Application Support/dev.mizu.video-overlap-merger/` 内の SQLite に保存します。保存済みの結果や再開に必要なデータを保持しながら、使われなくなったデータを約 1 週間ごとに整理します。
+検索データは端末内の SQLite に保存します。macOS では `~/Library/Application Support/dev.mizu.video-overlap-merger/`、Linux では `$XDG_DATA_HOME/dev.mizu.video-overlap-merger/`（既定は `~/.local/share/dev.mizu.video-overlap-merger/`）にあります。保存済みの結果や再開に必要なデータを保持しながら、使われなくなったデータを約 1 週間ごとに整理します。
 
 重複検索は映像から候補を推定します。繰り返しや静止画の多い映像では、短い固有場面も比較プレビューで確認してください。各動画の既定の映像・音声トラックを比較と結合に使います。
 

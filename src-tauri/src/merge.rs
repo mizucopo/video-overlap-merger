@@ -1,4 +1,4 @@
-use crate::media::{Video, ffmpeg, ffprobe, input_options};
+use crate::media::{Video, ffmpeg, ffprobe, input_options, passthrough_fps_option};
 use crate::scan::Overlap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -965,7 +965,7 @@ fn write_video_part(part: &VideoPart<'_>, path: &Path, h264: bool) -> Result<(),
             .arg("-t")
             .arg(timestamp(part.end - part.start))
             .args([
-                "-fps_mode",
+                passthrough_fps_option(),
                 "passthrough",
                 "-c:v",
                 "libx264",
@@ -1389,7 +1389,7 @@ mod tests {
                 .args([
                     "-map",
                     "0:v:0",
-                    "-fps_mode",
+                    passthrough_fps_option(),
                     "passthrough",
                     "-f",
                     "framemd5",
