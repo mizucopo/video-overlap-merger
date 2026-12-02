@@ -494,7 +494,7 @@ fn chosen_clips<'a>(
 const PROFILE_FIELDS: &str = concat!(
     "stream=codec_name,profile,level,width,height,pix_fmt,",
     "sample_aspect_ratio,field_order,color_range,color_space,color_transfer,color_primaries,",
-    "sample_rate,channels,channel_layout,extradata_hash:stream_side_data=rotation"
+    "sample_rate,channels,channel_layout,extradata_hash"
 );
 
 fn profile(video: &Video, index: usize) -> Result<serde_json::Value, String> {
@@ -525,6 +525,19 @@ fn profile(video: &Video, index: usize) -> Result<serde_json::Value, String> {
     // They can change on a remux without changing the compressed media.
     profile.remove("tags");
     profile.remove("disposition");
+    // ffprobe 4.4 has no stream_side_data selector. Keep the same rotation
+    // comparison by selecting the field from the nested stream data here.
+    if let Some(side_data) = profile
+        .get_mut("side_data_list")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in side_data
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            item.retain(|key, _| key == "rotation");
+        }
+    }
     Ok(serde_json::Value::Object(profile))
 }
 
@@ -1021,8 +1034,10 @@ fn write_audio_part(clip: &Clip<'_>, stream: usize, path: &Path) -> Result<Optio
     if !result.status.success() {
         let error = String::from_utf8_lossy(&result.stderr);
         let no_packets = |line: &str| {
-            line.contains("Output file is empty, nothing was encoded")
-                || line.contains("Nothing was written into output file, because at least one of its streams received no packets.")
+            line == "Empty output"
+                || line.contains("Output file is empty, nothing was encoded")
+                || (line.contains("Nothing was written into output file")
+                    && line.ends_with(", because at least one of its streams received no packets."))
         };
         if error.lines().any(no_packets)
             && error
