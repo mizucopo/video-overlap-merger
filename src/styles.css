@@ -112,23 +112,6 @@ button.teal:hover:not(:disabled) {
   background: #222630;
   border-bottom: 1px solid var(--border);
 }
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 0.7rem;
-  padding: 0.6rem 1.2rem;
-  border-bottom: 1px solid #343945;
-  font-weight: 680;
-}
-.brand-mark {
-  display: inline-block;
-  width: 16px;
-  height: 13px;
-  background: #3c8ff7;
-  border-radius: 3px;
-  box-shadow: 4px 4px #2dc8c0;
-  margin-right: 4px;
-}
 .search-form {
   display: flex;
   gap: 0.9rem;
