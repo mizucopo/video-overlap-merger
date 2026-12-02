@@ -30,6 +30,7 @@ struct Session {
     destination: Option<PathBuf>,
     plan: Option<PreparedPlan>,
     completed: Option<CompletedExport>,
+    #[cfg(not(target_os = "linux"))]
     previews: Vec<PathBuf>,
     preview_directory: Option<TempDir>,
 }
@@ -310,13 +311,18 @@ async fn write_export(
     .await
 }
 
+#[cfg(target_os = "linux")]
+type PreviewContent = tauri::ipc::Response;
+#[cfg(not(target_os = "linux"))]
+type PreviewContent = PathBuf;
+
 fn create_preview(
     app: &AppHandle,
     session: &mut Session,
     video: &Video,
     start: f64,
     length: f64,
-) -> Result<PathBuf, String> {
+) -> Result<PreviewContent, String> {
     if session.preview_directory.is_none() {
         session.preview_directory = Some(
             tempfile::Builder::new()
@@ -334,6 +340,27 @@ fn create_preview(
         .tempfile_in(directory.path())
         .map_err(|error| error.to_string())?;
     media::preview(video, start, length, file.path())?;
+    preview_response(app, session, file)
+}
+
+#[cfg(target_os = "linux")]
+fn preview_response(
+    _: &AppHandle,
+    _: &mut Session,
+    file: tempfile::NamedTempFile,
+) -> Result<PreviewContent, String> {
+    // The standalone WebKitGTK build needs a Blob to play local preview media.
+    fs::read(file.path())
+        .map(tauri::ipc::Response::new)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preview_response(
+    app: &AppHandle,
+    session: &mut Session,
+    file: tempfile::NamedTempFile,
+) -> Result<PreviewContent, String> {
     let path = file
         .path()
         .canonicalize()
@@ -359,7 +386,7 @@ async fn preview_source(
     id: usize,
     start: f64,
     duration: f64,
-) -> Result<PathBuf, String> {
+) -> Result<PreviewContent, String> {
     with_session(app, move |app, session| {
         let scan = get_search(app)?.result();
         let video = source(&scan, id)?;
@@ -369,7 +396,7 @@ async fn preview_source(
 }
 
 #[tauri::command]
-async fn preview_output(app: AppHandle, start: f64) -> Result<PathBuf, String> {
+async fn preview_output(app: AppHandle, start: f64) -> Result<PreviewContent, String> {
     with_session(app, move |app, session| {
         let output = session
             .completed
@@ -377,11 +404,11 @@ async fn preview_output(app: AppHandle, start: f64) -> Result<PathBuf, String> {
             .ok_or("書き出し済みの動画がありません。")?
             .output
             .clone();
-        let path = create_preview(app, session, &output, start, 30.0)?;
+        let preview = create_preview(app, session, &output, start, 30.0)?;
         if let Some(completed) = session.completed.as_mut() {
             completed.previewed = true;
         }
-        Ok(path)
+        Ok(preview)
     })
     .await
 }
