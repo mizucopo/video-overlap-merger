@@ -6,11 +6,21 @@
 
 ### macOS（Apple Silicon）
 
-1. Homebrew で `brew install ffmpeg` を実行し、FFmpeg と ffprobe をインストールします。
+#### Homebrew でインストール
+
+```sh
+brew install --cask mizucopo/tap/video-overlap-merger
+```
+
+FFmpeg と ffprobe は依存関係としてインストールされるため、個別のインストールは不要です。インストール後、Finder の「アプリケーション」フォルダから `Video Overlap Merger.app` を開きます。
+
+#### ZIP でインストール
+
+1. FFmpeg と ffprobe を別途インストールします。Homebrew で用意する場合は `brew install ffmpeg` を実行します。
 2. GitHub Releases の Assets から `video-overlap-merger-<バージョン>-macos-arm64.zip` をダウンロードします。 [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest)
 3. ZIP を展開して `Video Overlap Merger.app` を開きます。
 
-配布版はアドホック署名です。macOS が初回起動時に確認を求める場合は、Apple の案内を参照してください。 [Mac でアプリを安全に開く](https://support.apple.com/en-us/102445)
+どちらの配布版もアドホック署名です。macOS が初回起動時に確認を求める場合は、配布元が信頼できることを確認してから、Apple の案内に沿って開いてください。 [Mac でアプリを安全に開く](https://support.apple.com/en-us/102445)
 
 ### Linux（x86_64）
 
