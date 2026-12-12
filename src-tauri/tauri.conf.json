@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "Video Overlap Merger",
+        "theme": "Light",
         "width": 1440,
         "height": 950,
         "minWidth": 820,
