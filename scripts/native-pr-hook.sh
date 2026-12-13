@@ -29,6 +29,9 @@ install_windows_ffmpeg() {
 
 case "${1:-}" in
   before)
+    if [[ ${ARTIFACT_PLATFORM:-} == linux-x86_64 ]]; then
+      sudo apt-get install -y --no-install-recommends gstreamer1.0-plugins-good gstreamer1.0-libav
+    fi
     if [[ ${NATIVE_PR_TARGET:?} == *-pc-windows-msvc ]]; then
       install_windows_ffmpeg
     elif ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
