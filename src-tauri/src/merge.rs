@@ -1,7 +1,5 @@
 use crate::archive::FileIdentity;
-use crate::media::{
-    Video, ffmpeg, ffprobe, input_options, interruptible_output, passthrough_fps_option, probe_with,
-};
+use crate::media::{Video, ffmpeg, ffprobe, input_options, passthrough_fps_option, probe_with};
 use crate::scan::Overlap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -9,6 +7,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+mod gpu;
+pub(crate) use gpu::gpu_available;
+use gpu::{AttemptError, Step};
 
 type RunCommand<'a> = dyn Fn(&mut Command) -> io::Result<Output> + 'a;
 
@@ -71,6 +73,7 @@ pub(crate) struct ExportResult {
     pub(crate) path: PathBuf,
     pub(crate) mode: ExportMode,
     pub(crate) duration: f64,
+    pub(crate) encoder: Option<String>,
 }
 
 pub(crate) fn plan(
@@ -630,7 +633,12 @@ struct VideoPart<'a> {
     clip: Clip<'a>,
     start: f64,
     end: f64,
-    copy_frames: Option<usize>,
+    action: VideoAction,
+}
+
+enum VideoAction {
+    Copy(usize),
+    Seam(Vec<f64>),
 }
 
 fn video_parts<'a>(
@@ -686,6 +694,16 @@ fn video_parts<'a>(
             .filter(|&(time, _)| in_range(time))
             .collect();
         let mut cursor = start;
+        let seam = |from: f64, to: f64| {
+            let first = timeline.frames.partition_point(|&t| t < from);
+            let last = timeline.frames.partition_point(|&t| t < to);
+            VideoAction::Seam(
+                timeline.frames[first..last]
+                    .iter()
+                    .map(|t| t - from)
+                    .collect(),
+            )
+        };
         if let (Some(&(copy_start, first)), Some(&(copy_end, last))) =
             (cut_indices.first(), cut_indices.last())
             && first < last
@@ -695,14 +713,14 @@ fn video_parts<'a>(
                     clip,
                     start,
                     end: copy_start,
-                    copy_frames: None,
+                    action: seam(start, copy_start),
                 });
             }
             parts.push(VideoPart {
                 clip,
                 start: copy_start,
                 end: copy_end,
-                copy_frames: Some(last - first),
+                action: VideoAction::Copy(last - first),
             });
             cursor = copy_end;
         }
@@ -711,11 +729,14 @@ fn video_parts<'a>(
                 clip,
                 start: cursor,
                 end,
-                copy_frames: None,
+                action: seam(cursor, end),
             });
         }
     }
-    for part in parts.iter().filter(|part| part.copy_frames.is_none()) {
+    for part in parts
+        .iter()
+        .filter(|part| matches!(part.action, VideoAction::Seam(_)))
+    {
         let profile = &profiles[&part.clip.video.id];
         if profile["codec_name"] != "h264"
             || profile["pix_fmt"] != "yuv420p"
@@ -729,7 +750,10 @@ fn video_parts<'a>(
             );
         }
     }
-    if parts.iter().all(|part| part.copy_frames.is_none()) {
+    if parts
+        .iter()
+        .all(|part| matches!(part.action, VideoAction::Seam(_)))
+    {
         return Err("選択した区間全体の再エンコードが必要です。".into());
     }
     Ok(parts)
@@ -744,7 +768,7 @@ enum Preparation<'a> {
         assessment: ExportAssessment,
         video: Vec<VideoPart<'a>>,
         audio: Vec<Clip<'a>>,
-        h264: bool,
+        video_profile: serde_json::Value,
     },
     Hold(String),
 }
@@ -776,7 +800,6 @@ fn prepare<'a>(
         .values()
         .next()
         .ok_or("結合する映像がありません。")?;
-    let h264 = first["codec_name"] == "h264";
     if profiles.values().any(|profile| profile != first) {
         return Ok(Preparation::Hold(
             "選択した映像のコーデック・解像度・色設定などが異なり、全編の再エンコードが必要です。"
@@ -804,7 +827,10 @@ fn prepare<'a>(
         Ok(parts) => parts,
         Err(reason) => return Ok(Preparation::Hold(reason)),
     };
-    let assessment = if parts.iter().any(|part| part.copy_frames.is_none()) {
+    let assessment = if parts
+        .iter()
+        .any(|part| matches!(part.action, VideoAction::Seam(_)))
+    {
         ExportAssessment {
             mode: ExportMode::Seams,
             reason:
@@ -821,7 +847,7 @@ fn prepare<'a>(
         assessment,
         video: parts,
         audio,
-        h264,
+        video_profile: first.clone(),
     })
 }
 
@@ -883,7 +909,8 @@ pub(crate) fn stage_export(
     plan: &Plan,
     choices: &[Choice],
     output: &Path,
-    stopped: &dyn Fn() -> bool,
+    use_gpu: bool,
+    run: &RunCommand<'_>,
 ) -> Result<StagedExport, String> {
     if !output.is_absolute()
         || !output
@@ -898,33 +925,37 @@ pub(crate) fn stage_export(
         Err(error) => return Err(format!("保存先を確認できません。{error}")),
     }
 
-    let run = |command: &mut Command| interruptible_output(command, stopped);
-    let (assessment, video, audio, h264) = match prepare(videos, plan, choices, &run)? {
+    let (assessment, video, audio, video_profile) = match prepare(videos, plan, choices, run)? {
         Preparation::Ready {
             assessment,
             video,
             audio,
-            h264,
-        } => (assessment, video, audio, h264),
+            video_profile,
+        } => (assessment, video, audio, video_profile),
         Preparation::Hold(reason) => return Err(reason),
     };
+    let h264 = video_profile["codec_name"] == "h264";
     let parent = output
         .parent()
         .ok_or("保存先のフォルダが見つかりません。")?;
     let working = working_directory(parent)?;
     let mut video_names = Vec::with_capacity(video.len());
-    let frame_count = video.len();
+    let mut seams = Vec::new();
     let mut cursor = 0.0;
-    for (index, part) in video.into_iter().enumerate() {
+    for (index, part) in video.iter().enumerate() {
         // MP4 carries H.264 parameter sets per part. The concat demuxer converts
         // each one to Annex B, preserving the headers of copied and encoded GOPs.
         let extension = if h264 { "mp4" } else { "mkv" };
         let name = format!("video-{index}.{extension}");
-        write_video_part(&part, &working.path().join(&name), h264, &run)?;
+        let path = working.path().join(&name);
+        match &part.action {
+            VideoAction::Copy(_) => write_video_part(part, &path, h264, None, run)?,
+            VideoAction::Seam(pts) => seams.push((part, path, pts)),
+        }
         video_names.push((name, cursor));
         cursor += part.end - part.start;
     }
-    let gap_limit = (0.025 * frame_count as f64).clamp(0.15, 0.35);
+    let gap_limit = (0.025 * video.len() as f64).clamp(0.15, 0.35);
     if (cursor - plan.duration).abs() > gap_limit {
         return Err(
             "映像フレームの境界に合わせた結果、結合プランと書き出しの長さに差が出ました。".into(),
@@ -937,7 +968,7 @@ pub(crate) fn stage_export(
             continue;
         };
         let name = format!("audio-{index}.mkv");
-        if let Some(delay) = write_audio_part(clip, stream, &working.path().join(&name), &run)? {
+        if let Some(delay) = write_audio_part(clip, stream, &working.path().join(&name), run)? {
             // The concat demuxer subtracts each part's start timestamp.
             audio_names.push((name, clip.output_start + delay));
         }
@@ -945,37 +976,89 @@ pub(crate) fn stage_export(
 
     let video_list = write_manifest(working.path(), "video.ffconcat", &video_names, cursor)?;
     let temporary_output = working.path().join("output.mkv");
-    let mut command = ffmpeg();
-    command.args(["-v", "error", "-nostdin", "-xerror", "-n"]);
-    concat_input(&mut command, &video_list);
-    if let Some((_, first_start)) = audio_names.first() {
-        let audio_list = write_manifest(
-            working.path(),
-            "audio.ffconcat",
-            &audio_names,
+    let audio_list = audio_names
+        .first()
+        .map(|(_, start)| {
+            write_manifest(
+                working.path(),
+                "audio.ffconcat",
+                &audio_names,
+                plan.duration,
+            )
+            .map(|list| (list, *start))
+        })
+        .transpose()?;
+
+    // Only the seams and their muxed result depend on the encoder. Reuse the
+    // exact same copied packets, manifests and source selections on fallback.
+    let render = |encoder: Option<&gpu::Encoder>| -> Result<f64, AttemptError> {
+        for (part, path, pts) in &seams {
+            write_video_part(part, path, h264, encoder, run)?;
+            if encoder.is_some() {
+                gpu::verify_seam(path, &video_profile, pts, run)?;
+            }
+        }
+        let mut command = ffmpeg();
+        command.args(["-v", "error", "-nostdin", "-xerror", "-n"]);
+        concat_input(&mut command, &video_list);
+        if let Some((list, start)) = &audio_list {
+            command.arg("-itsoffset").arg(timestamp(*start));
+            concat_input(&mut command, list);
+        }
+        command.args(["-map", "0:v:0"]);
+        if audio_list.is_some() {
+            command.args(["-map", "1:a:0"]);
+        }
+        command
+            .args([
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-c",
+                "copy",
+                "-f",
+                "matroska",
+            ])
+            .arg(&temporary_output);
+        gpu::checked(&mut command, run, encoder.map(|_| Step::Mux))?;
+        let expected_frames = encoder.map(|_| {
+            video
+                .iter()
+                .map(|part| match &part.action {
+                    VideoAction::Copy(count) => *count,
+                    VideoAction::Seam(pts) => pts.len(),
+                })
+                .sum()
+        });
+        verify_output(
+            &temporary_output,
             plan.duration,
-        )?;
-        command.arg("-itsoffset").arg(timestamp(*first_start));
-        concat_input(&mut command, &audio_list);
-    }
-    command.args(["-map", "0:v:0"]);
-    if !audio_names.is_empty() {
-        command.args(["-map", "1:a:0"]);
-    }
-    command
-        .args([
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-c",
-            "copy",
-            "-f",
-            "matroska",
-        ])
-        .arg(&temporary_output);
-    checked_output(&mut command, &run)?;
-    let duration = verify_output(&temporary_output, plan.duration, gap_limit, &run)?;
+            gap_limit,
+            expected_frames,
+            run,
+        )
+    };
+    let (duration, encoder) = if seams.is_empty() {
+        (render(None)?, None)
+    } else {
+        let discard = || {
+            for path in seams
+                .iter()
+                .map(|(_, path, _)| path)
+                .chain([&temporary_output])
+            {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("一時ファイルを削除できません。{e}")),
+                }
+            }
+            Ok(())
+        };
+        let (duration, description) = gpu::render(use_gpu, &video_profile, run, render, discard)?;
+        (duration, Some(description))
+    };
     let video = probe_with(&temporary_output, 0, run)?;
     for video in videos
         .iter()
@@ -998,6 +1081,7 @@ pub(crate) fn stage_export(
             path: output.to_path_buf(),
             mode: assessment.mode,
             duration,
+            encoder,
         },
     })
 }
@@ -1006,9 +1090,13 @@ fn write_video_part(
     part: &VideoPart<'_>,
     path: &Path,
     h264: bool,
+    encoder: Option<&gpu::Encoder>,
     run: &RunCommand<'_>,
-) -> Result<(), String> {
+) -> Result<(), AttemptError> {
     let mut command = ffmpeg();
+    if let Some(encoder) = encoder {
+        encoder.device_options(&mut command);
+    }
     input_options(command.args(["-v", "error", "-nostdin", "-xerror", "-n"]))
         .arg("-ss")
         .arg(timestamp(part.start.max(0.0)))
@@ -1022,7 +1110,7 @@ fn write_video_part(
             "-map_metadata",
             "-1",
         ]);
-    if let Some(count) = part.copy_frames {
+    if let VideoAction::Copy(count) = part.action {
         command
             .args(["-c:v", "copy", "-frames:v"])
             .arg(count.to_string());
@@ -1031,9 +1119,11 @@ fn write_video_part(
         command
             .arg("-t")
             .arg(timestamp(part.end - part.start))
-            .args([
-                fps_option,
-                "passthrough",
+            .args([fps_option, "passthrough"]);
+        if let Some(encoder) = encoder {
+            encoder.encode_options(&mut command);
+        } else {
+            command.args([
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -1045,12 +1135,13 @@ fn write_video_part(
                 "-x264-params",
                 "open-gop=0:repeat-headers=1:sps-id=1",
             ]);
+        }
     }
     if h264 {
         command.args(["-video_track_timescale", "90000", "-f", "mp4"]);
     }
     command.arg(path);
-    checked_output(&mut command, run)?;
+    gpu::checked(&mut command, run, encoder.map(|_| Step::Encode))?;
     Ok(())
 }
 
@@ -1169,9 +1260,11 @@ fn verify_output(
     path: &Path,
     expected: f64,
     tolerance: f64,
+    expected_frames: Option<usize>,
     run: &RunCommand<'_>,
-) -> Result<f64, String> {
-    let result = checked_output(
+) -> Result<f64, AttemptError> {
+    let step = expected_frames.map(|_| Step::Verify);
+    let result = gpu::checked(
         ffprobe()
             .args([
                 "-v",
@@ -1185,29 +1278,45 @@ fn verify_output(
             ])
             .arg(path),
         run,
+        step,
     )?;
     let duration = parse_time(std::str::from_utf8(&result.stdout).ok().map(str::trim))
-        .ok_or("結合版の長さを検証できません。")?;
+        .ok_or_else(|| AttemptError::Incompatible("結合版の長さを検証できません。".into()))?;
     if (duration - expected).abs() > tolerance {
-        return Err(format!(
+        return Err(AttemptError::Incompatible(format!(
             "結合版の長さがプランと一致しません（{duration:.2} 秒 / {expected:.2} 秒）。"
-        ));
+        )));
     }
-    checked_output(
-        ffmpeg()
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-xerror",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
-            .arg(path)
-            .args(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"]),
-        run,
-    )?;
+    let mut command = ffmpeg();
+    command
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-map", "0:v:0", "-map", "0:a:0?"]);
+    if expected_frames.is_some() {
+        let fps_option = passthrough_fps_option(run).map_err(|error| error.to_string())?;
+        command.args([fps_option, "passthrough", "-progress", "pipe:1"]);
+    }
+    let decoded = gpu::checked(command.args(["-f", "null", "-"]), run, step)?;
+    if let Some(expected) = expected_frames {
+        let progress = String::from_utf8_lossy(&decoded.stdout);
+        let frames = progress
+            .lines()
+            .rev()
+            .find_map(|s| s.strip_prefix("frame="));
+        if frames.and_then(|value| value.trim().parse().ok()) != Some(expected) {
+            return Err(AttemptError::Incompatible(
+                "結合後のフレーム数が一致しません。".into(),
+            ));
+        }
+    }
     Ok(duration)
 }
 
@@ -1256,12 +1365,20 @@ fn command_output(command: &mut Command) -> Result<Output, String> {
 }
 
 fn checked_output(command: &mut Command, run: &RunCommand<'_>) -> Result<Output, String> {
-    let result = run(command).map_err(|error| {
+    let result = run_output(command, run)?;
+    check_status(command, result)
+}
+
+fn run_output(command: &mut Command, run: &RunCommand<'_>) -> Result<Output, String> {
+    run(command).map_err(|error| {
         format!(
             "{} を起動できません。{error}",
             command.get_program().to_string_lossy()
         )
-    })?;
+    })
+}
+
+fn check_status(command: &Command, result: Output) -> Result<Output, String> {
     if !result.status.success() {
         let message = String::from_utf8_lossy(&result.stderr);
         let tail: Vec<_> = message.lines().rev().take(4).collect();
@@ -1276,8 +1393,10 @@ fn checked_output(command: &mut Command, run: &RunCommand<'_>) -> Result<Output,
 
 #[cfg(test)]
 mod tests {
+    mod gpu_export;
+
     use super::*;
-    use crate::media::{check_tools, probe};
+    use crate::media::{check_tools, interruptible_output, probe};
     use crate::scan::MatchKind;
 
     fn export(
@@ -1286,7 +1405,7 @@ mod tests {
         choices: &[Choice],
         output: &Path,
     ) -> Result<ExportResult, String> {
-        let staged = stage_export(videos, plan, choices, output, &|| false)?;
+        let staged = stage_export(videos, plan, choices, output, false, &Command::output)?;
         assert!(!output.exists());
         let (result, video) = staged.publish()?;
         assert_eq!(video.path, result.path);
@@ -1513,6 +1632,15 @@ mod tests {
         assert!((video_duration - expected).abs() < 0.05, "{video_duration}");
     }
 
+    fn forbid_gpu(command: &mut Command) -> io::Result<Output> {
+        assert!(
+            !command
+                .get_args()
+                .any(|arg| arg == "-encoders" || arg.to_string_lossy().starts_with("h264_"))
+        );
+        command.output()
+    }
+
     #[test]
     fn exports_lossless_with_separate_audio_selection_and_never_overwrites() {
         if check_tools().is_err() {
@@ -1536,7 +1664,9 @@ mod tests {
             ExportMode::Lossless
         );
         let output = work.path().join("combined.mkv");
-        let exported = export(&videos, &plan, &choices, &output).unwrap();
+        let staged = stage_export(&videos, &plan, &choices, &output, true, &forbid_gpu).unwrap();
+        let (exported, _) = staged.publish().unwrap();
+        assert!(exported.encoder.is_none());
         assert_export_length(&exported, 7.0);
         assert_eq!(exported.mode, ExportMode::Lossless);
         assert!((105..=115).contains(&tone_crossings(&output, 1.0)));
@@ -1580,7 +1710,12 @@ mod tests {
             saw_staged_output.set(staged_output_exists);
             staged_output_exists
         };
-        assert!(stage_export(&videos, &plan, &choices, &output, &stopped).is_err());
+        assert!(
+            stage_export(&videos, &plan, &choices, &output, false, &|cmd| {
+                interruptible_output(cmd, &stopped)
+            })
+            .is_err()
+        );
         assert!(saw_staged_output.get());
         assert!(!output.exists());
         assert_eq!(work.path().read_dir().unwrap().count(), 2);
@@ -1590,7 +1725,8 @@ mod tests {
                 .all(|video| video.identity.verify(&video.path).is_ok())
         );
 
-        let staged = stage_export(&videos, &plan, &choices, &output, &|| false).unwrap();
+        let staged =
+            stage_export(&videos, &plan, &choices, &output, false, &Command::output).unwrap();
         assert!(!output.exists());
         fs::write(&output, b"existing output").unwrap();
         assert!(staged.publish().is_err());
@@ -1720,7 +1856,9 @@ mod tests {
             ExportMode::Seams
         );
         let output = work.path().join("seam.mkv");
-        let exported = export(&videos, &seam, &choices, &output).unwrap();
+        let staged = stage_export(&videos, &seam, &choices, &output, false, &forbid_gpu).unwrap();
+        let (exported, _) = staged.publish().unwrap();
+        assert_eq!(exported.encoder.as_deref(), Some("CPU（libx264）"));
         assert_export_length(&exported, 7.0);
         let frames = frame_hashes(&output);
         assert_eq!(frames.len(), 70);
@@ -1751,6 +1889,43 @@ mod tests {
         );
         let absent = work.path().join("held.mkv");
         assert!(export(&videos, &hold, &choices, &absent).is_err());
+        assert!(stage_export(&videos, &hold, &choices, &absent, true, &forbid_gpu).is_err());
         assert!(!absent.exists());
+    }
+
+    #[test]
+    fn exports_with_available_hardware_or_reports_cpu_fallback() {
+        if check_tools().is_err() {
+            return;
+        }
+        let available = gpu_available();
+        eprintln!("GPU available: {available}");
+        let work = working_directory(&std::env::temp_dir()).unwrap();
+        let videos = [
+            media(work.path(), 0, "320x240", 6, 20, 440),
+            media(work.path(), 1, "320x240", 4, 20, 880),
+        ];
+        let seam = plan(&videos, &[overlap(0, 1, 3.0, 0.0, 3.0)], &[0, 1], false).unwrap();
+        let choices = [Choice {
+            segment_id: 1,
+            video_id: Some(1),
+            audio_id: Some(0),
+        }];
+        let output = work.path().join("seam.mkv");
+        let staged =
+            stage_export(&videos, &seam, &choices, &output, true, &Command::output).unwrap();
+        assert!(!output.exists());
+        let (exported, _) = staged.publish().unwrap();
+        let encoder = exported.encoder.as_deref().unwrap();
+        eprintln!("{encoder}");
+        assert!(encoder.starts_with("GPU（h264_") || encoder.contains("CPU（libx264）に切り替え"));
+        assert_eq!(exported.mode, ExportMode::Seams);
+        assert_export_length(&exported, 7.0);
+        let frames = frame_hashes(&output);
+        assert_eq!(frames.len(), 70);
+        assert_eq!(frames[..20], frame_hashes(&videos[0].path)[..20]);
+        assert_eq!(frames[30..], frame_hashes(&videos[1].path));
+        assert!((105..=115).contains(&tone_crossings(&output, 4.0)));
+        assert!((215..=225).contains(&tone_crossings(&output, 6.5)));
     }
 }

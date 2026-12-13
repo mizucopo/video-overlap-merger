@@ -278,16 +278,29 @@ video {
 .preview-actions {
   margin-top: 0.85rem;
 }
-.pair-toggle {
+.pair-toggle,
+.gpu-toggle {
   display: flex;
   align-items: center;
+}
+.pair-toggle {
   gap: 0.45rem;
   margin-top: 0.7rem;
   color: var(--muted);
 }
-.pair-toggle input {
+.pair-toggle input,
+.gpu-toggle input {
   min-height: 0;
   accent-color: var(--blue);
+}
+.gpu-toggle {
+  font-weight: 650;
+  gap: 0.7rem;
+}
+.gpu-toggle input {
+  margin: 0;
+  width: 1.15rem;
+  height: 1.15rem;
 }
 .preview-actions label,
 .review-controls label {
@@ -461,6 +474,7 @@ button.block:hover:not(:disabled) {
   margin-top: 0.75rem;
 }
 #export-path,
+#export-encoder,
 #dialog-message,
 #status,
 #warning-list {
