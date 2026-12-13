@@ -325,9 +325,9 @@ pub(super) fn verify_seam(
                 "-select_streams",
                 "v:0",
                 "-show_streams",
-                "-show_packets",
+                "-show_frames",
                 "-show_entries",
-                &format!("{PROFILE_FIELDS}:packet=pts_time,flags"),
+                &format!("{PROFILE_FIELDS}:frame=key_frame,pts_time,pkt_pts_time,interlaced_frame"),
                 "-of",
                 "json",
             ])
@@ -337,7 +337,17 @@ pub(super) fn verify_seam(
     )?;
     let data: Value = serde_json::from_slice(&result.stdout)
         .map_err(|_| AttemptError::Incompatible("つなぎ目の映像を検証できません。".into()))?;
+    validate_seam(&data, source, expected_pts)
+}
+
+fn validate_seam(data: &Value, source: &Value, expected_pts: &[f64]) -> Result<(), AttemptError> {
     let stream = &data["streams"][0];
+    // ffprobe 4.4 can omit field_order even on progressive H.264. Check
+    // every decoded frame, including when stream metadata is unavailable.
+    let frames = data["frames"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     // SPS/PPS and level can legitimately differ between independently encoded
     // GOPs. The decoded picture and its display metadata must agree.
     if [
@@ -353,36 +363,48 @@ pub(super) fn verify_seam(
     ]
     .iter()
     .any(|field| stream[field] != source[field])
-        || stream["field_order"] != "progressive"
+        || !matches!(
+            stream["field_order"].as_str(),
+            None | Some("progressive" | "unknown")
+        )
+        || frames.iter().any(|frame| frame["interlaced_frame"] != 0)
         || stream.get("side_data_list").is_some()
     {
         return Err(AttemptError::Incompatible(
             "つなぎ目の映像形式や色設定が元動画と一致しません。".into(),
         ));
     }
-    let packets = data["packets"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut pts: Vec<_> = packets
-        .iter()
-        .filter_map(|packet| parse_time(packet["pts_time"].as_str()))
-        .collect();
-    pts.sort_by(f64::total_cmp);
-    if !packets
-        .first()
-        .and_then(|p| p["flags"].as_str())
-        .is_some_and(|flags| flags.starts_with('K'))
-        || pts.len() != packets.len()
-        || pts.len() != expected_pts.len()
-        || pts
-            .iter()
-            .zip(expected_pts)
-            .any(|(a, b)| (a - b).abs() > 0.001)
+    // Decoded frames are in presentation order. Older ffprobe calls the
+    // timestamp pkt_pts_time, newer versions use pts_time.
+    if frames.first().is_none_or(|f| f["key_frame"] != 1)
+        || frames.len() != expected_pts.len()
+        || frames.iter().zip(expected_pts).any(|(frame, expected)| {
+            let pts = frame.get("pts_time").unwrap_or(&frame["pkt_pts_time"]);
+            parse_time(pts.as_str()).is_none_or(|t| (t - expected).abs() > 0.001)
+        })
     {
         return Err(AttemptError::Incompatible(
             "つなぎ目のフレーム数または時刻が一致しません。".into(),
         ));
     }
     Ok(())
+}
+
+#[test]
+fn checks_decoded_frames_when_ffprobe_omits_field_order() {
+    let source = serde_json::json!({"codec_name":"h264", "pix_fmt":"yuv420p"});
+    let mut data = serde_json::json!({
+        "streams": [source],
+        "frames": [
+            {"key_frame":1, "pkt_pts_time":"0.000000", "interlaced_frame":0},
+            {"key_frame":0, "pkt_pts_time":"0.100000", "interlaced_frame":0}
+        ]
+    });
+    let verify = |data: &Value| validate_seam(data, &source, &[0.0, 0.1]);
+    verify(&data).unwrap();
+    data["frames"][1]["interlaced_frame"] = 1.into();
+    assert!(verify(&data).is_err());
+    data["frames"][1]["interlaced_frame"] = 0.into();
+    data["frames"][1]["pkt_pts_time"] = "0.150000".into();
+    assert!(verify(&data).is_err());
 }
