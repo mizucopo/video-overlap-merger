@@ -1,0 +1,360 @@
+//! Optional hardware encoding of H.264 seams. The export plan is immutable here.
+
+use super::{PROFILE_FIELDS, RunCommand, check_status, parse_time, run_output};
+use crate::media::{ffmpeg, ffprobe, input_options};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+pub(super) enum Encoder {
+    VideoToolbox,
+    Nvenc,
+    Vaapi(PathBuf),
+}
+
+impl Encoder {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::Nvenc => "h264_nvenc",
+            Self::Vaapi(_) => "h264_vaapi",
+        }
+    }
+
+    pub(super) fn device_options(&self, command: &mut Command) {
+        if let Self::Vaapi(device) = self {
+            command.arg("-vaapi_device").arg(device);
+        }
+    }
+
+    pub(super) fn encode_options(&self, command: &mut Command) {
+        // Use explicit high-quality modes, never the encoders' default bitrate.
+        // Allow B frames to retain decode delay when joining copied GOPs.
+        command.args(["-c:v", self.name()]);
+        match self {
+            Self::VideoToolbox => command.args([
+                "-allow_sw",
+                "0",
+                "-q:v",
+                "80",
+                "-bf",
+                "3",
+                "-pix_fmt",
+                "yuv420p",
+            ]),
+            Self::Nvenc => command.args([
+                "-rc", "constqp", "-qp", "16", "-bf", "3", "-pix_fmt", "yuv420p",
+            ]),
+            Self::Vaapi(_) => command.args([
+                "-vf",
+                "format=nv12,hwupload",
+                "-rc_mode",
+                "CQP",
+                "-qp",
+                "16",
+                "-bf",
+                "2",
+            ]),
+        };
+    }
+}
+
+fn candidates(run: &RunCommand<'_>) -> Result<Vec<Encoder>, String> {
+    let output = run_output(ffmpeg().args(["-hide_banner", "-encoders"]), run)?;
+    let names = String::from_utf8_lossy(&output.stdout);
+    let mut encoders = Vec::new();
+    if cfg!(target_os = "macos") {
+        encoders.push(Encoder::VideoToolbox);
+    } else if cfg!(target_os = "linux") {
+        encoders.push(Encoder::Nvenc);
+        if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+            let mut devices: Vec<_> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+                .map(|e| e.path())
+                .collect();
+            devices.sort();
+            encoders.extend(devices.into_iter().map(Encoder::Vaapi));
+        }
+    }
+    encoders.retain(|encoder| {
+        output.status.success()
+            && names
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(encoder.name()))
+    });
+    Ok(encoders)
+}
+
+#[derive(Debug)]
+pub(super) enum AttemptError {
+    Fatal(String),
+    Incompatible(String),
+}
+
+impl From<String> for AttemptError {
+    fn from(error: String) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<AttemptError> for String {
+    fn from(error: AttemptError) -> String {
+        match error {
+            AttemptError::Fatal(message) | AttemptError::Incompatible(message) => message,
+        }
+    }
+}
+
+pub(super) fn render(
+    enabled: bool,
+    profile: &Value,
+    run: &RunCommand<'_>,
+    attempt: impl Fn(Option<&Encoder>) -> Result<f64, AttemptError>,
+    discard: impl Fn() -> Result<(), String>,
+) -> Result<(f64, String), String> {
+    let cpu = "CPU（libx264）";
+    if !enabled {
+        return Ok((attempt(None)?, cpu.into()));
+    }
+    // prepare already requires progressive H.264 4:2:0 without rotation or
+    // side data. Leave HDR and full-range conversions to the existing path.
+    let mut reason = "この映像の色設定は GPU 支援の対象外です。".to_string();
+    if matches!(
+        profile["color_range"].as_str(),
+        None | Some("tv" | "unknown")
+    ) && !matches!(
+        profile["color_transfer"].as_str(),
+        Some("smpte2084" | "arib-std-b67")
+    ) {
+        reason =
+            "この FFmpeg とデバイスで使える H.264 ハードウェアエンコーダーがありません。".into();
+        // The list only identifies candidates. Encode the actual selected seam
+        // to exercise the device, dimensions, quality controls and timestamps.
+        for encoder in candidates(run)? {
+            match attempt(Some(&encoder)) {
+                Ok(duration) => return Ok((duration, format!("GPU（{}）", encoder.name()))),
+                Err(AttemptError::Fatal(error)) => return Err(error),
+                Err(AttemptError::Incompatible(message)) => {
+                    reason = format!("{} で{message}", encoder.name());
+                    discard()?;
+                }
+            }
+        }
+    }
+    Ok((attempt(None)?, format!("{cpu}に切り替えました。{reason}")))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Step {
+    Encode,
+    Mux,
+    Verify,
+}
+
+// A failed process alone is not a reason to retry. Only accept positive
+// encoder/bitstream diagnostics. An interrupted run never reaches this test.
+fn incompatible(step: Step, stderr: &str) -> bool {
+    let message = stderr.to_ascii_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|s| message.contains(s));
+    if has(&[
+        "no space left",
+        "disk quota",
+        "read-only file system",
+        "file too large",
+        "input/output error",
+        "error writing",
+        "error closing",
+        "could not write header",
+        "file exists",
+        "not overwriting",
+    ]) {
+        return false;
+    }
+    // Device permissions and missing driver libraries can produce OS errors
+    // too. These failures occur before FFmpeg opens the destination.
+    if matches!(step, Step::Encode)
+        && has(&[
+            "device creation failed",
+            "cannot load libcuda",
+            "no va display",
+            "unknown encoder",
+            "unrecognized option",
+            "error selecting an encoder",
+        ])
+    {
+        return true;
+    }
+    if has(&[
+        "permission denied",
+        "operation not permitted",
+        "no such file or directory",
+        "error opening output file",
+        "error opening file",
+        "stale file handle",
+    ]) {
+        return false;
+    }
+    match step {
+        Step::Encode => {
+            !has(&["error opening input"])
+                && has(&[
+                    "[h264_videotoolbox @",
+                    "[h264_nvenc @",
+                    "[h264_vaapi @",
+                    "error setting option",
+                    "error while opening encoder",
+                    "error initializing output stream",
+                    "error submitting video frame to the encoder",
+                    "error encoding",
+                    "cannot create compression session",
+                    "failed to initialise vaapi",
+                    "hwupload @",
+                    "no capable devices",
+                ])
+        }
+        Step::Mux | Step::Verify => has(&[
+            "non-monotonic",
+            "non monotonically increasing",
+            "invalid dts",
+            "invalid data found when processing input",
+            "moov atom not found",
+            "error while decoding stream #0:0",
+            "error submitting packet to decoder",
+            "h264 @",
+            "h264_mp4toannexb @",
+        ]),
+    }
+}
+
+#[test]
+fn distinguishes_hardware_and_bitstream_failures_from_io_failures() {
+    assert!(incompatible(
+        Step::Encode,
+        "[h264_nvenc @ 0x1] Cannot load libcuda.so.1"
+    ));
+    assert!(incompatible(
+        Step::Encode,
+        "Device creation failed: Permission denied"
+    ));
+    assert!(incompatible(
+        Step::Encode,
+        "Unknown encoder 'h264_vaapi'\nError opening output files: Encoder not found"
+    ));
+    assert!(incompatible(
+        Step::Mux,
+        "Non-monotonic DTS; previous: 2900, current: 2800"
+    ));
+    assert!(incompatible(
+        Step::Verify,
+        "[h264 @ 0x1] non-existing PPS 0 referenced"
+    ));
+    assert!(!incompatible(
+        Step::Encode,
+        "[h264_nvenc @ 0x1] Error writing trailer: No space left on device"
+    ));
+    assert!(!incompatible(
+        Step::Mux,
+        "Error opening output file: Permission denied"
+    ));
+    assert!(!incompatible(
+        Step::Encode,
+        "Invalid data found when processing input"
+    ));
+}
+
+pub(super) fn checked(
+    command: &mut Command,
+    run: &RunCommand<'_>,
+    step: Option<Step>,
+) -> Result<Output, AttemptError> {
+    let output = run_output(command, run)?;
+    if let Some(step) = step
+        && !output.stderr.is_empty()
+        && incompatible(step, &String::from_utf8_lossy(&output.stderr))
+    {
+        // These commands log at error level. Even a successful exit with
+        // decoder errors is insufficient evidence for hardware output.
+        let reason = match step {
+            Step::Encode => "エンコーダーを初期化できないか、映像の処理に失敗しました。",
+            Step::Mux => "コピー区間とつなぎ目を結合できませんでした。",
+            Step::Verify => "映像を正常に読み取れませんでした。",
+        };
+        return Err(AttemptError::Incompatible(reason.into()));
+    }
+    Ok(check_status(command, output)?)
+}
+
+pub(super) fn verify_seam(
+    path: &Path,
+    source: &Value,
+    expected_pts: &[f64],
+    run: &RunCommand<'_>,
+) -> Result<(), AttemptError> {
+    let result = checked(
+        input_options(ffprobe().args(["-v", "error"]))
+            .args([
+                "-select_streams",
+                "v:0",
+                "-show_streams",
+                "-show_packets",
+                "-show_entries",
+                &format!("{PROFILE_FIELDS}:packet=pts_time,flags"),
+                "-of",
+                "json",
+            ])
+            .arg(path),
+        run,
+        Some(Step::Verify),
+    )?;
+    let data: Value = serde_json::from_slice(&result.stdout)
+        .map_err(|_| AttemptError::Incompatible("つなぎ目の映像を検証できません。".into()))?;
+    let stream = &data["streams"][0];
+    // SPS/PPS and level can legitimately differ between independently encoded
+    // GOPs. The decoded picture and its display metadata must agree.
+    if [
+        "codec_name",
+        "width",
+        "height",
+        "pix_fmt",
+        "sample_aspect_ratio",
+        "color_range",
+        "color_space",
+        "color_transfer",
+        "color_primaries",
+    ]
+    .iter()
+    .any(|field| stream[field] != source[field])
+        || stream["field_order"] != "progressive"
+        || stream.get("side_data_list").is_some()
+    {
+        return Err(AttemptError::Incompatible(
+            "つなぎ目の映像形式や色設定が元動画と一致しません。".into(),
+        ));
+    }
+    let packets = data["packets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut pts: Vec<_> = packets
+        .iter()
+        .filter_map(|packet| parse_time(packet["pts_time"].as_str()))
+        .collect();
+    pts.sort_by(f64::total_cmp);
+    if !packets
+        .first()
+        .and_then(|p| p["flags"].as_str())
+        .is_some_and(|flags| flags.starts_with('K'))
+        || pts.len() != packets.len()
+        || pts.len() != expected_pts.len()
+        || pts
+            .iter()
+            .zip(expected_pts)
+            .any(|(a, b)| (a - b).abs() > 0.001)
+    {
+        return Err(AttemptError::Incompatible(
+            "つなぎ目のフレーム数または時刻が一致しません。".into(),
+        ));
+    }
+    Ok(())
+}

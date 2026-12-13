@@ -109,6 +109,12 @@
                 spellcheck="false"
               />
             </label>
+            <label
+              class="gpu-toggle"
+              title="つなぎ目の映像を再エンコードするときだけ GPU を使います。利用できない場合は CPU で処理します。"
+            >
+              <input id="use-gpu" type="checkbox" autocomplete="off" /> GPU支援を使う
+            </label>
             <div class="assessment" id="assessment" aria-live="polite">
               「方式を確認」で書き出し方法を判定します。
             </div>
@@ -151,6 +157,7 @@
       <section id="completed" class="lower-panel" aria-labelledby="completed-title" hidden>
         <h2 id="completed-title">書き出し結果</h2>
         <p id="export-path"></p>
+        <p id="export-encoder" hidden></p>
         <div class="review-controls">
           <label for="output-offset"
             >再生開始

@@ -1,5 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
+import { bindGpuPreference } from "./lib/gpu-preference.js";
 import {
   groupsOf,
   hasMissingAudioChoice,
@@ -17,7 +18,7 @@ import {
 type ElementConstructor<T extends Element> = new () => T;
 type Mode = "lossless" | "seams" | "hold";
 type Assessment = { mode: Mode; reason: string };
-type ExportResult = { path: string; mode: Mode; duration: number };
+type ExportResult = { path: string; mode: Mode; duration: number; encoder: string | null };
 type PreviewContent = string | ArrayBuffer | number[];
 type QuarantineItem = { id: string; original: string; retained: string; available: boolean };
 type Organization =
@@ -893,6 +894,9 @@ function renderCompleted(): void {
   }
   html("export-path").textContent =
     `${state.completed.path} · ${time(state.completed.duration)} · ${modeLabels[state.completed.mode]}`;
+  const encoder = html("export-encoder");
+  encoder.hidden = !state.completed.encoder;
+  encoder.textContent = state.completed.encoder;
   const list = html("original-list");
   list.replaceChildren(
     ...state.originals.map((video) => {
@@ -1046,6 +1050,9 @@ input("include-pair").addEventListener("change", () => {
   void run("一致区間を反映しています…", () => prepare(false));
 });
 select("basis").addEventListener("change", renderDestination);
+bindGpuPreference(input("use-gpu"), () =>
+  status("GPU 支援の設定を保存できませんでした。変更は今回の起動中のみ有効です。", true),
+);
 select("video-source").addEventListener("change", () =>
   setChoice("videoId", select("video-source").value),
 );
@@ -1079,6 +1086,7 @@ click("export", "動画を書き出しています…", async () => {
       choices: selection(),
       basisId: Number(select("basis").value),
       name: input("filename").value,
+      useGpu: input("use-gpu").checked,
     });
   } finally {
     exportWriting = false;

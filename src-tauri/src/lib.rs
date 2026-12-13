@@ -346,6 +346,7 @@ async fn write_export(
     choices: Vec<Choice>,
     basis_id: usize,
     name: String,
+    use_gpu: Option<bool>,
 ) -> Result<Option<ExportResult>, String> {
     let slot = app.state::<ExportSlot>();
     let job = {
@@ -356,7 +357,15 @@ async fn write_export(
         Arc::clone(active.insert(Arc::new(ExportJob::default())))
     };
     let result = with_session(app.clone(), move |app, session| {
-        let staged = stage_export(app, session, choices, basis_id, &name, &job);
+        let staged = stage_export(
+            app,
+            session,
+            choices,
+            basis_id,
+            &name,
+            use_gpu.unwrap_or(false),
+            &job,
+        );
         // Cancellation and the decision to publish are mutually exclusive.
         if !job.finish_as(ExportJob::FINISHING) {
             session.completed = None;
@@ -383,6 +392,7 @@ fn stage_export(
     choices: Vec<Choice>,
     basis_id: usize,
     name: &str,
+    use_gpu: bool,
     job: &ExportJob,
 ) -> Result<(merge::StagedExport, HashMap<usize, Video>), String> {
     let output_name = output_name(name)?;
@@ -412,7 +422,8 @@ fn stage_export(
         &prepared.plan,
         &choices,
         &destination,
-        &|| job.is(ExportJob::CANCELLED),
+        use_gpu,
+        &|command| media::interruptible_output(command, &|| job.is(ExportJob::CANCELLED)),
     )?;
     Ok((staged, originals))
 }
