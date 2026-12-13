@@ -174,7 +174,7 @@
             <input id="output-offset" type="number" min="0" step="any" value="0" /> 秒</label
           >
           <button id="load-output" type="button">結果をプレビュー</button>
-          <button id="confirm-output" type="button" disabled>プレビューを確認した</button>
+          <button id="confirm-output" type="button" hidden disabled>プレビューを確認した</button>
         </div>
         <video
           id="output-video"
@@ -190,7 +190,7 @@
         </div>
       </section>
 
-      <details class="lower-panel" id="quarantine">
+      <details class="lower-panel" id="quarantine" hidden>
         <summary>退避済み動画</summary>
         <ul id="quarantine-list">
           <li class="muted">退避済みの動画はありません。</li>

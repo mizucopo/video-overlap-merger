@@ -132,7 +132,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.release_tag }}
-          RELEASE_ASSET_NAMES: "${{ steps.metadata.outputs.zip_prefix }}-linux-x86_64.zip|${{ steps.metadata.outputs.zip_prefix }}-macos-arm64.zip"
+          RELEASE_ASSET_NAMES: "${{ steps.metadata.outputs.zip_prefix }}-linux-x86_64.zip|${{ steps.metadata.outputs.zip_prefix }}-windows-x64.zip|${{ steps.metadata.outputs.zip_prefix }}-windows-arm64.zip|${{ steps.metadata.outputs.zip_prefix }}-macos-arm64.zip"
           INSPECT_DRAFT_RELEASES: "true"
         run: |
           set -euo pipefail
@@ -384,6 +384,12 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
           - platform: macos-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
@@ -482,13 +488,11 @@ jobs:
           $artifactDir = Join-Path $env:RUNNER_TEMP "tauri-artifacts"
           New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
           $zipPath = Join-Path $artifactDir "$($env:ZIP_PREFIX)-$($env:ARTIFACT_PLATFORM).zip"
-          $distributionFiles = @(
-            $applications[0].FullName,
-            "docs/THIRD-PARTY-NOTICES.txt"
-          )
-          foreach ($path in $distributionFiles) {
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Windows distribution file: $path" }
-          }
+          $staging = Join-Path $env:RUNNER_TEMP ([System.IO.Path]::GetRandomFileName())
+          python -I .github/scripts/tauri-licenses.py stage $staging
+          if ($LASTEXITCODE -ne 0) { throw "Could not stage Windows licenses." }
+          $distributionFiles = @($applications[0].FullName)
+          $distributionFiles += @(Get-ChildItem -LiteralPath $staging -File | ForEach-Object { $_.FullName })
           Compress-Archive -LiteralPath $distributionFiles -DestinationPath $zipPath
           "path=$zipPath" >> $env:GITHUB_OUTPUT
 
@@ -512,17 +516,7 @@ jobs:
           fi
           artifact_dir="$RUNNER_TEMP/tauri-artifacts"
           mkdir -p "$artifact_dir"
-
-
-
-
-          for license in "THIRD-PARTY-NOTICES.txt"; do
-            resource="${applications[0]}/Contents/Resources/licenses/$license"
-            if [ ! -f "$resource" ] || ! cmp -s "docs/$license" "$resource"; then
-              echo "::error::Missing or different macOS license resource: $resource"
-              exit 1
-            fi
-          done
+          python3 -I .github/scripts/tauri-licenses.py verify "${applications[0]}/Contents/Resources/licenses"
           ditto -c -k --keepParent "${applications[0]}" \
             "$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
           echo "path=$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip" >> "$GITHUB_OUTPUT"
@@ -558,13 +552,7 @@ jobs:
           staging="$(mktemp -d "$RUNNER_TEMP/tauri-stage.XXXXXX")"
           trap 'rm -rf "$staging"' EXIT
           install -m 755 "$executable" "$staging/"
-          for license in "docs/THIRD-PARTY-NOTICES.txt"; do
-            if [ -e "$staging/${license##*/}" ]; then
-              echo "::error::Linux distribution filename collision: $license"
-              exit 1
-            fi
-            install -m 644 "$license" "$staging/"
-          done
+          python3 -I .github/scripts/tauri-licenses.py stage "$staging"
           artifact_dir="$RUNNER_TEMP/tauri-artifacts"
           mkdir -p "$artifact_dir"
           zip_path="$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
@@ -582,6 +570,8 @@ jobs:
         run: |
           $destination = Join-Path $env:RUNNER_TEMP "tauri-smoke"
           Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $destination
+          python -I .github/scripts/tauri-licenses.py verify $destination
+          if ($LASTEXITCODE -ne 0) { throw "Could not verify Windows licenses." }
           $applications = @(Get-ChildItem -LiteralPath $destination -Filter "*.exe" -File)
           if ($applications.Count -ne 1) { throw "Expected exactly one extracted Windows application." }
           $process = Start-Process -FilePath $applications[0].FullName -WorkingDirectory $destination -PassThru
@@ -620,6 +610,7 @@ jobs:
             echo "::error::Expected exactly one extracted macOS application."
             exit 1
           fi
+          python3 -I .github/scripts/tauri-licenses.py verify "${applications[0]}/Contents/Resources/licenses"
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${applications[0]}/Contents/Info.plist")"
           application="${applications[0]}/Contents/MacOS/$executable"
           (
@@ -647,6 +638,7 @@ jobs:
           set -euo pipefail
           destination="$(mktemp -d "$RUNNER_TEMP/tauri-smoke.XXXXXX")"
           unzip -q "$ZIP_PATH" -d "$destination"
+          python3 -I .github/scripts/tauri-licenses.py verify "$destination"
           applications=()
           for candidate in "$destination"/*; do
             if [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]]; then
@@ -726,11 +718,11 @@ jobs:
         run: |
           set -euo pipefail
           artifact_dir="$RUNNER_TEMP/release-assets"
-          if [ "$(find "$artifact_dir" -maxdepth 1 -type f | wc -l)" -ne 2 ]; then
+          if [ "$(find "$artifact_dir" -maxdepth 1 -type f | wc -l)" -ne 4 ]; then
             echo "::error::Unexpected number of distribution ZIPs."
             exit 1
           fi
-          for platform in linux-x86_64 macos-arm64; do
+          for platform in linux-x86_64 windows-x64 windows-arm64 macos-arm64; do
             zip_path="$artifact_dir/$ZIP_PREFIX-$platform.zip"
             if [ ! -s "$zip_path" ]; then
               echo "::error::Missing distribution ZIP: $zip_path"
@@ -753,7 +745,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           INSPECT_DRAFT_RELEASES: "true"
         run: |
-          RELEASE_ASSET_NAMES="$ZIP_PREFIX-linux-x86_64.zip|$ZIP_PREFIX-macos-arm64.zip"
+          RELEASE_ASSET_NAMES="$ZIP_PREFIX-linux-x86_64.zip|$ZIP_PREFIX-windows-x64.zip|$ZIP_PREFIX-windows-arm64.zip|$ZIP_PREFIX-macos-arm64.zip"
           inspect_release_state() {
             set -euo pipefail
 
@@ -922,15 +914,6 @@ jobs:
                    (.size | type == "number" and . > 0))))' \
               "$RELEASE_RESPONSE" > /dev/null
           }
-          reject_unselected_distribution_assets() {
-            local unselected_names="$ZIP_PREFIX-windows-x64.zip|$ZIP_PREFIX-windows-arm64.zip"
-            if ! jq -e --arg names "$unselected_names" \
-              '.assets as $assets | all($names | split("|")[]; . as $name | all($assets[]; .name != $name))' \
-              "$RELEASE_RESPONSE" > /dev/null; then
-              echo "::error::Draft GitHub Release contains a ZIP for an unselected Tauri target."
-              exit 1
-            fi
-          }
           inspect_release_state
 
           if [ "$release_exists" != "true" ]; then
@@ -969,9 +952,8 @@ jobs:
             exit 0
           fi
 
-          reject_unselected_distribution_assets
           artifact_dir="$RUNNER_TEMP/release-assets"
-          for platform in linux-x86_64 macos-arm64; do
+          for platform in linux-x86_64 windows-x64 windows-arm64 macos-arm64; do
             asset_name="$ZIP_PREFIX-$platform.zip"
             if [ "$(jq -r --arg name "$asset_name" \
               'any(.assets[]; .name == $name and .state == "uploaded" and
@@ -994,7 +976,6 @@ jobs:
           done
 
           github_release_read --path "/releases/$release_id" > "$RELEASE_RESPONSE"
-          reject_unselected_distribution_assets
           if ! verify_release_assets true; then
             echo "::error::Draft GitHub Release $TAG is not ready for publication."
             exit 1

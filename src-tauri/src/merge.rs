@@ -999,8 +999,11 @@ pub(crate) fn stage_export(
             }
         }
         let mut command = ffmpeg();
+        // FFmpeg resolves concat entries as URLs. Keep the verbatim Windows
+        // prefix (\\?\) and any '#' in the destination out of the manifest URL.
+        command.current_dir(working.path());
         command.args(["-v", "error", "-nostdin", "-xerror", "-n"]);
-        concat_input(&mut command, &video_list);
+        concat_input(&mut command, video_list);
         if let Some((list, start)) = &audio_list {
             command.arg("-itsoffset").arg(timestamp(*start));
             concat_input(&mut command, list);
@@ -1071,7 +1074,10 @@ pub(crate) fn stage_export(
             )
         })?;
     }
-    fs::File::open(&temporary_output)
+    // Windows requires a write handle for FlushFileBuffers.
+    fs::File::options()
+        .write(true)
+        .open(&temporary_output)
         .and_then(|file| file.sync_all())
         .map_err(|error| format!("書き出しを保存できません。{error}"))?;
     Ok(StagedExport {
@@ -1221,7 +1227,7 @@ fn audio_start(path: &Path, run: &RunCommand<'_>) -> Result<f64, String> {
         .ok_or_else(|| "音声の開始時刻を確認できません。".into())
 }
 
-fn concat_input(command: &mut Command, path: &Path) {
+fn concat_input(command: &mut Command, name: &str) {
     command
         .args([
             "-protocol_whitelist",
@@ -1232,15 +1238,15 @@ fn concat_input(command: &mut Command, path: &Path) {
             "1",
             "-i",
         ])
-        .arg(path);
+        .arg(name);
 }
 
 fn write_manifest(
     root: &Path,
-    name: &str,
+    name: &'static str,
     files: &[(String, f64)],
     end: f64,
-) -> Result<PathBuf, String> {
+) -> Result<&'static str, String> {
     let mut script = String::from("ffconcat version 1.0\n");
     for (index, (file, start)) in files.iter().enumerate() {
         let next = files
@@ -1251,9 +1257,9 @@ fn write_manifest(
             timestamp(next - start)
         ));
     }
-    let path = root.join(name);
-    fs::write(&path, script).map_err(|error| format!("結合用の一覧を作成できません。{error}"))?;
-    Ok(path)
+    fs::write(root.join(name), script)
+        .map_err(|error| format!("結合用の一覧を作成できません。{error}"))?;
+    Ok(name)
 }
 
 fn verify_output(
@@ -1663,7 +1669,9 @@ mod tests {
             analyze(&videos, &plan, &choices).unwrap().mode,
             ExportMode::Lossless
         );
-        let output = work.path().join("combined.mkv");
+        let destination = work.path().join("動画 #1");
+        fs::create_dir(&destination).unwrap();
+        let output = destination.canonicalize().unwrap().join("combined.mkv");
         let staged = stage_export(&videos, &plan, &choices, &output, true, &forbid_gpu).unwrap();
         let (exported, _) = staged.publish().unwrap();
         assert!(exported.encoder.is_none());

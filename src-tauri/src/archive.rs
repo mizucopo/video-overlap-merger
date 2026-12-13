@@ -1,16 +1,20 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, Metadata};
+use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+#[cfg(unix)]
+use std::{fs::Metadata, os::unix::fs::MetadataExt};
 
 pub(crate) const QUARANTINE_DIRECTORY: &str = ".video-overlap-merger-quarantine";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct FileIdentity {
     device: u64,
+    #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    inode: [u8; 16],
     size: u64,
     modified: FileTimestamp,
     created: Option<FileTimestamp>,
@@ -61,11 +65,82 @@ fn file_timestamps_load_the_old_shape_and_support_times_before_epoch() {
     assert_ne!(before, legacy);
 }
 
+#[test]
+fn file_identity_survives_storage_and_rejects_same_size_replacement() {
+    let folder = tempfile::tempdir().unwrap();
+    let clip = folder.path().join("元動画.mp4");
+    fs::write(&clip, b"first").unwrap();
+    let identity = FileIdentity::read(&clip).unwrap();
+    let stored = serde_json::to_string(&identity).unwrap();
+    let restored: FileIdentity = serde_json::from_str(&stored).unwrap();
+    restored.verify(&clip).unwrap();
+    let moved = folder.path().join("moved.mp4");
+    fs::rename(&clip, &moved).unwrap();
+    assert!(restored.same_file_after_move(&FileIdentity::read(&moved).unwrap()));
+    fs::write(&clip, b"other").unwrap();
+    let replacement = FileIdentity::read(&clip).unwrap();
+    assert_ne!(restored.inode, replacement.inode);
+    assert!(restored.verify(&clip).is_err());
+}
+
 impl FileIdentity {
+    #[cfg(windows)]
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        use std::os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, FileIdInfo,
+            GetFileInformationByHandleEx,
+        };
+
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("通常のファイルを確認できません。"));
+        }
+
+        let mut id = FILE_ID_INFO::default();
+        let mut basic = FILE_BASIC_INFO::default();
+        // Query the full file ID and change time on the same handle as the metadata.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            ) != 0
+                && GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&raw mut basic).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                ) != 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            device: id.VolumeSerialNumber,
+            inode: id.FileId.Identifier,
+            size: metadata.len(),
+            modified: metadata.modified()?.into(),
+            created: metadata.created().ok().map(Into::into),
+            changed: (basic.ChangeTime, 0),
+        })
+    }
+
+    #[cfg(unix)]
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
         Self::from_metadata(&fs::symlink_metadata(path)?)
     }
 
+    #[cfg(unix)]
     fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
         if !metadata.is_file() {
             return Err(io::Error::other("通常のファイルを確認できません。"));

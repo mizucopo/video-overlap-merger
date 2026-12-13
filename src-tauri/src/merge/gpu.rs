@@ -66,17 +66,19 @@ fn candidates(run: &RunCommand<'_>) -> Result<Vec<Encoder>, String> {
     let mut encoders = Vec::new();
     if cfg!(target_os = "macos") {
         encoders.push(Encoder::VideoToolbox);
-    } else if cfg!(target_os = "linux") {
+    } else if cfg!(any(target_os = "linux", windows)) {
         encoders.push(Encoder::Nvenc);
-        if let Ok(entries) = std::fs::read_dir("/dev/dri") {
-            let mut devices: Vec<_> = entries
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
-                .map(|e| e.path())
-                .collect();
-            devices.sort();
-            encoders.extend(devices.into_iter().map(Encoder::Vaapi));
-        }
+    }
+    if cfg!(target_os = "linux")
+        && let Ok(entries) = std::fs::read_dir("/dev/dri")
+    {
+        let mut devices: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+            .map(|e| e.path())
+            .collect();
+        devices.sort();
+        encoders.extend(devices.into_iter().map(Encoder::Vaapi));
     }
     encoders.retain(|encoder| {
         output.status.success()
@@ -121,16 +123,27 @@ fn probe_encoders(run: &RunCommand<'_>) -> bool {
     })
 }
 
+#[cfg(test)]
+pub(super) fn test_status(code: u8) -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(i32::from(code) << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(u32::from(code))
+    }
+}
+
 #[test]
 fn requires_encoded_output_from_a_usable_device() {
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::ExitStatus;
-
-    let probe = |encoders: &str, status: i32, bytes: &[u8]| {
+    let probe = |encoders: &str, status: u8, bytes: &[u8]| {
         probe_encoders(&|command| {
             let listing = command.get_args().any(|arg| arg == "-encoders");
             Ok(Output {
-                status: ExitStatus::from_raw(if listing { 0 } else { status << 8 }),
+                status: test_status(if listing { 0 } else { status }),
                 stdout: if listing { encoders.as_bytes() } else { bytes }.to_vec(),
                 stderr: Vec::new(),
             })
@@ -238,6 +251,8 @@ fn incompatible(step: Step, stderr: &str) -> bool {
             "failed to initialise vaapi connection",
             "for option 'vaapi_device'",
             "cannot load libcuda",
+            "cannot load nvcuda.dll",
+            "cannot load nvencodeapi64.dll",
             "no va display",
             "unknown encoder",
             "unrecognized option",
@@ -297,6 +312,14 @@ fn incompatible(step: Step, stderr: &str) -> bool {
 
 #[test]
 fn distinguishes_hardware_and_bitstream_failures_from_io_failures() {
+    assert!(incompatible(
+        Step::Encode,
+        "[h264_nvenc @ 0x1] Cannot load nvcuda.dll: No such file or directory"
+    ));
+    assert!(incompatible(
+        Step::Encode,
+        "[h264_nvenc @ 0x1] Cannot load nvEncodeAPI64.dll: No such file or directory"
+    ));
     assert!(incompatible(
         Step::Encode,
         "[h264_nvenc @ 0x1] Cannot load libcuda.so.1"

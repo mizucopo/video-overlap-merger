@@ -64,9 +64,28 @@ fn executable(name: &str) -> Command {
         .map(|directory| Path::new(directory).join(name))
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(name));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let binary = {
+        let filename = format!("{name}.exe");
+        // Only resolve absolute PATH entries, never an executable from the working directory.
+        std::env::var_os("PATH")
+            .as_deref()
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(&filename))
+            .find(|path| path.is_file())
+            .unwrap_or_default()
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
     let binary = name;
     let mut command = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command.stdin(Stdio::null());
     command
 }
@@ -355,7 +374,9 @@ fn interruptible_output_stops_running_process() {
     let started = std::time::Instant::now();
     let checked_before_spawn = std::cell::Cell::new(false);
     let stopped = || checked_before_spawn.replace(true);
-    let error = interruptible_output(Command::new("sleep").arg("30"), &stopped).unwrap_err();
+    let mut process = ffmpeg();
+    process.args(["-re", "-f", "lavfi", "-i", "color=d=30", "-f", "null", "-"]);
+    let error = interruptible_output(&mut process, &stopped).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert!(started.elapsed() < Duration::from_secs(10));
 }

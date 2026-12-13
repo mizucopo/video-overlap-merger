@@ -1,7 +1,7 @@
 mod archive;
 mod media;
 mod merge;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod operation_dialog;
 mod scan;
 mod search;
@@ -22,7 +22,7 @@ use std::{
 use archive::{Organization, QuarantinedItem};
 use media::Video;
 use merge::{Choice, ExportAssessment, ExportResult, Plan};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use operation_dialog::{Action, Operation};
 use scan::ScanResult;
 use search::{Search, Snapshot};
@@ -194,7 +194,7 @@ async fn search_cancel(app: AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())?
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tauri::command]
 async fn show_operation_dialog(
     app: AppHandle,
@@ -333,7 +333,37 @@ async fn assess_export(app: AppHandle, choices: Vec<Choice>) -> Result<ExportAss
     .await
 }
 
+#[cfg(windows)]
+fn invalid_windows_name(name: &str) -> bool {
+    // The NTFS stream separator and Win32 device aliases are not ordinary files.
+    if name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.chars().any(|c| c < ' ') {
+        return true;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
 fn output_name(name: &str) -> Result<&Path, String> {
+    #[cfg(windows)]
+    if invalid_windows_name(name) {
+        return Err("Windows で使用できるファイル名を指定してください。".into());
+    }
     let path = Path::new(name);
     if name.trim() != name
         || path.file_name().and_then(|value| value.to_str()) != Some(name)
@@ -549,6 +579,11 @@ fn verified_export(session: &mut Session) -> Result<&mut CompletedExport, String
 }
 
 #[tauri::command]
+fn organization_available() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[tauri::command]
 async fn confirm_output(app: AppHandle) -> Result<(), String> {
     with_session(app, |app, session| {
         get_search(app)?.complete_result()?;
@@ -670,7 +705,7 @@ pub fn run() {
             search_resume,
             search_pause,
             search_cancel,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             show_operation_dialog,
             prepare_plan,
             pick_destination,
@@ -680,6 +715,7 @@ pub fn run() {
             write_export,
             preview_source,
             preview_output,
+            organization_available,
             confirm_output,
             organize_original,
             list_quarantine,
@@ -703,6 +739,24 @@ mod tests {
         let finishing = ExportJob::default();
         assert!(finishing.finish_as(ExportJob::FINISHING));
         assert!(!finishing.finish_as(ExportJob::CANCELLED));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_reserved_names_and_alternate_streams() {
+        for name in [
+            r"C:\film.mkv",
+            r"folder\film.mkv",
+            "film:movie.mkv",
+            "NUL.mkv",
+            "con.test.mkv",
+            "LPT1.mkv",
+            "com9.mkv",
+            "name?.mkv",
+        ] {
+            assert!(output_name(name).is_err(), "{name}");
+        }
+        assert!(output_name("COM10.mkv").is_ok());
     }
 
     #[test]

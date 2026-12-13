@@ -8,12 +8,19 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::choose;
+
+#[cfg(unix)]
 use std::{
     cell::RefCell,
     sync::{Arc, mpsc},
     time::Duration,
 };
 
+#[cfg(unix)]
 use tauri::{WebviewWindow, async_runtime::spawn_blocking};
 
 #[derive(Clone, Copy)]
@@ -39,15 +46,18 @@ pub(crate) enum Action {
     Cancel,
 }
 
+#[cfg(unix)]
 struct OpenDialog {
     token: Arc<()>,
     close: Box<dyn FnOnce()>,
 }
 
+#[cfg(unix)]
 thread_local! {
     static OPEN: RefCell<Option<OpenDialog>> = const { RefCell::new(None) };
 }
 
+#[cfg(unix)]
 fn take_dialog(token: &Arc<()>) -> Option<OpenDialog> {
     OPEN.with_borrow_mut(|open| {
         if open
@@ -61,6 +71,7 @@ fn take_dialog(token: &Arc<()>) -> Option<OpenDialog> {
     })
 }
 
+#[cfg(unix)]
 pub(crate) async fn choose(
     window: WebviewWindow,
     operation: Operation,
