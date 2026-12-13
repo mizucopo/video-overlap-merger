@@ -1,10 +1,11 @@
 //! Optional hardware encoding of H.264 seams. The export plan is immutable here.
 
 use super::{PROFILE_FIELDS, RunCommand, check_status, parse_time, run_output};
-use crate::media::{ffmpeg, ffprobe, input_options};
+use crate::media::{ffmpeg, ffprobe, input_options, interruptible_output};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 pub(super) enum Encoder {
     VideoToolbox,
@@ -84,6 +85,65 @@ fn candidates(run: &RunCommand<'_>) -> Result<Vec<Encoder>, String> {
                 .any(|line| line.split_whitespace().nth(1) == Some(encoder.name()))
     });
     Ok(encoders)
+}
+
+pub(crate) fn gpu_available() -> bool {
+    // Bound the whole startup check, including drivers that hang on init.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    probe_encoders(&|command| interruptible_output(command, &|| Instant::now() >= deadline))
+}
+
+fn probe_encoders(run: &RunCommand<'_>) -> bool {
+    // An encoder may be compiled into FFmpeg without a usable driver. Exercise
+    // the export options without opening any user media or destination files.
+    let Ok(encoders) = candidates(run) else {
+        return false;
+    };
+    encoders.into_iter().any(|encoder| {
+        let mut command = ffmpeg();
+        encoder.device_options(&mut command);
+        command.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=640x360:r=25:d=0.16",
+            "-frames:v",
+            "4",
+        ]);
+        encoder.encode_options(&mut command);
+        run(command.args(["-f", "h264", "pipe:1"])).is_ok_and(|result| {
+            result.status.success() && result.stderr.is_empty() && !result.stdout.is_empty()
+        })
+    })
+}
+
+#[test]
+fn requires_encoded_output_from_a_usable_device() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    let probe = |encoders: &str, status: i32, bytes: &[u8]| {
+        probe_encoders(&|command| {
+            let listing = command.get_args().any(|arg| arg == "-encoders");
+            Ok(Output {
+                status: ExitStatus::from_raw(if listing { 0 } else { status << 8 }),
+                stdout: if listing { encoders.as_bytes() } else { bytes }.to_vec(),
+                stderr: Vec::new(),
+            })
+        })
+    };
+    let hardware = " V..... h264_videotoolbox\n V..... h264_nvenc\n";
+    assert!(!probe(" V..... libx264\n", 0, b"video"));
+    assert!(!probe(hardware, 1, b"partial"));
+    assert!(!probe(hardware, 0, b""));
+    assert!(!probe_encoders(&|_| Err(
+        std::io::ErrorKind::Interrupted.into()
+    )));
+    assert!(probe(hardware, 0, b"video"));
 }
 
 #[derive(Debug)]

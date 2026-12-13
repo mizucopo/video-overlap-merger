@@ -109,12 +109,22 @@
                 spellcheck="false"
               />
             </label>
-            <label
-              class="gpu-toggle"
-              title="つなぎ目の映像を再エンコードするときだけ GPU を使います。利用できない場合は CPU で処理します。"
-            >
-              <input id="use-gpu" type="checkbox" autocomplete="off" /> GPU支援を使う
-            </label>
+            <div>
+              <label
+                class="gpu-toggle"
+                title="つなぎ目の映像を再エンコードするときだけ GPU を使います。利用できない場合は CPU で処理します。"
+              >
+                <input
+                  id="use-gpu"
+                  type="checkbox"
+                  autocomplete="off"
+                  aria-describedby="gpu-note"
+                  disabled
+                />
+                GPU支援を使う
+              </label>
+              <small id="gpu-note" class="muted" role="status"></small>
+            </div>
             <div class="assessment" id="assessment" aria-live="polite">
               「方式を確認」で書き出し方法を判定します。
             </div>

@@ -1,41 +1,72 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { bindGpuPreference } from "../../src/lib/gpu-preference.js";
 
-afterEach(() => vi.unstubAllGlobals());
-
-function openSettings(onSaveError = vi.fn()) {
-  const checkbox = Object.assign(new EventTarget(), { checked: false });
-  bindGpuPreference(checkbox, onSaveError);
-  return checkbox;
+function openSettings(availability = Promise.resolve(true)) {
+  const checkbox = Object.assign(new EventTarget(), { checked: false, disabled: false });
+  const note = { textContent: "" };
+  const warn = vi.fn();
+  const ready = bindGpuPreference(checkbox, note, availability, warn);
+  return { checkbox, note, ready, warn };
 }
 
 describe("GPU preference", () => {
-  it("starts disabled and remembers both enabling and disabling across launches", () => {
+  beforeEach(() => {
     const values = new Map<string, string>();
     vi.stubGlobal("localStorage", {
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => values.set(key, value),
     });
-    const first = openSettings();
-    expect(first.checked).toBe(false);
-    first.checked = true;
-    first.dispatchEvent(new Event("change"));
-    const next = openSettings();
-    expect(next.checked).toBe(true);
-    next.checked = false;
-    next.dispatchEvent(new Event("change"));
-    expect(openSettings().checked).toBe(false);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("defaults to on only after availability is confirmed", async () => {
+    const { checkbox, note, ready } = openSettings();
+    expect(checkbox.disabled).toBe(true);
+    expect(checkbox.checked).toBe(false);
+    expect(note.textContent).toContain("確認中");
+    await ready;
+    expect(checkbox.disabled).toBe(false);
+    expect(checkbox.checked).toBe(true);
+    expect(note.textContent).toBe("");
   });
 
-  it("keeps the current choice usable and reports a failed save without storage", () => {
-    vi.stubGlobal("localStorage", undefined);
-    const warn = vi.fn();
-    const checkbox = openSettings(warn);
+  it("remembers disabling and re-enabling across unavailable launches", async () => {
+    let settings = openSettings();
+    await settings.ready;
+    for (const choice of [false, true]) {
+      settings.checkbox.checked = choice;
+      settings.checkbox.dispatchEvent(new Event("change"));
+
+      const unavailable = openSettings(Promise.resolve(false));
+      await unavailable.ready;
+      expect(unavailable.checkbox.disabled).toBe(true);
+      expect(unavailable.checkbox.checked).toBe(false);
+      expect(unavailable.note.textContent).toContain("利用できません");
+
+      settings = openSettings();
+      await settings.ready;
+      expect(settings.checkbox.disabled).toBe(false);
+      expect(settings.checkbox.checked).toBe(choice);
+    }
+  });
+
+  it("resolves with GPU disabled if the check fails", async () => {
+    const { checkbox, note, ready } = openSettings(Promise.reject(new Error("FFmpeg")));
+    await ready;
+    expect(checkbox.disabled).toBe(true);
     expect(checkbox.checked).toBe(false);
-    checkbox.checked = true;
+    expect(note.textContent).toContain("確認できません");
+  });
+
+  it("keeps the current choice usable and reports a failed save without storage", async () => {
+    vi.stubGlobal("localStorage", undefined);
+    const { checkbox, ready, warn } = openSettings();
+    await ready;
+    expect(checkbox.checked).toBe(true);
+    checkbox.checked = false;
     checkbox.dispatchEvent(new Event("change"));
     expect(warn).toHaveBeenCalledOnce();
-    expect(checkbox.checked).toBe(true);
+    expect(checkbox.checked).toBe(false);
   });
 });

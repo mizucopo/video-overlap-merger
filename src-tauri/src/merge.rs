@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 mod gpu;
+pub(crate) use gpu::gpu_available;
 use gpu::{AttemptError, Step};
 
 type RunCommand<'a> = dyn Fn(&mut Command) -> io::Result<Output> + 'a;
@@ -1897,6 +1898,8 @@ mod tests {
         if check_tools().is_err() {
             return;
         }
+        let available = gpu_available();
+        eprintln!("GPU available: {available}");
         let work = working_directory(&std::env::temp_dir()).unwrap();
         let videos = [
             media(work.path(), 0, "320x240", 6, 20, 440),

@@ -1050,8 +1050,11 @@ input("include-pair").addEventListener("change", () => {
   void run("一致区間を反映しています…", () => prepare(false));
 });
 select("basis").addEventListener("change", renderDestination);
-bindGpuPreference(input("use-gpu"), () =>
-  status("GPU 支援の設定を保存できませんでした。変更は今回の起動中のみ有効です。", true),
+const gpuReady = bindGpuPreference(
+  input("use-gpu"),
+  html("gpu-note"),
+  invoke<boolean>("gpu_available"),
+  () => status("GPU 支援の設定を保存できませんでした。変更は今回の起動中のみ有効です。", true),
 );
 select("video-source").addEventListener("change", () =>
   setChoice("videoId", select("video-source").value),
@@ -1079,6 +1082,9 @@ click("assess", "書き出し方法を判定中…", async () => {
   status("書き出し方法を確認できます。");
 });
 click("export", "動画を書き出しています…", async () => {
+  if (state.assessment?.mode === "seams") {
+    await gpuReady;
+  }
   exportWriting = true;
   let completed: ExportResult | null;
   try {

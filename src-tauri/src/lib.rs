@@ -320,6 +320,11 @@ async fn reset_destination(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn gpu_available() -> bool {
+    spawn_blocking(merge::gpu_available).await.unwrap_or(false)
+}
+
+#[tauri::command]
 async fn assess_export(app: AppHandle, choices: Vec<Choice>) -> Result<ExportAssessment, String> {
     with_session(app, move |app, session| {
         let (scan, prepared) = prepared(app, session)?;
@@ -670,6 +675,7 @@ pub fn run() {
             prepare_plan,
             pick_destination,
             reset_destination,
+            gpu_available,
             assess_export,
             write_export,
             preview_source,
