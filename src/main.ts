@@ -82,7 +82,7 @@ const stageLabels: Record<SearchStage, string> = {
 };
 const countFormat = new Intl.NumberFormat("ja-JP");
 const dateFormat = new Intl.DateTimeFormat("ja-JP", { dateStyle: "short", timeStyle: "short" });
-const trackColors = ["#4c99fa", "#f6b44e", "#a97bf5", "#52cba6", "#e881a4", "#73bdff"];
+const trackColors = ["#5273da", "#238c87", "#9260cb", "#bf691b", "#c64f7b", "#277fae"];
 const choices = new Map<number, Choice>();
 const excludedPairs = new Set<number>();
 const state = {
@@ -639,7 +639,7 @@ function color(id: number): string {
   return (
     trackColors[
       (state.group?.videos.findIndex((video) => video.id === id) ?? 0) % trackColors.length
-    ] ?? "#55d9d4"
+    ] ?? "var(--teal)"
   );
 }
 

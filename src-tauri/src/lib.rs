@@ -608,6 +608,12 @@ async fn delete_quarantine(app: AppHandle, id: String, confirmation: String) -> 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            // On Linux a desktop portal update can override the initial GTK theme.
+            if matches!(event, tauri::WindowEvent::ThemeChanged(tauri::Theme::Dark)) {
+                window.app_handle().set_theme(Some(tauri::Theme::Light));
+            }
+        })
         .manage(Mutex::new(Session::default()))
         .manage(ExportSlot::default())
         .setup(|app| {
