@@ -33,12 +33,11 @@ FFmpeg と ffprobe は依存関係としてインストールされるため、�
 
 ### Linux（x86_64）
 
-Ubuntu 22.04 x86_64 でビルドしています。デスクトップ環境に WebKitGTK 4.1、GTK 3、libxdo、FFmpeg と ffprobe が必要です。WebKitGTK でプレビューの H.264 映像と AAC 音声を再生するため、GStreamer のプラグインもインストールします。
+Ubuntu 22.04 x86_64 でビルドしています。デスクトップ環境に WebKitGTK 4.1、GTK 3、libxdo、FFmpeg と ffprobe が必要です。AppImage には H.264 映像と AAC 音声のプレビューに必要な GStreamer プラグインを同梱します。
 
 ```sh
 sudo apt update
-sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 ffmpeg \
-  gstreamer1.0-plugins-good gstreamer1.0-libav libfuse2
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 ffmpeg libfuse2
 ```
 
 [GitHub Releases](https://github.com/mizucopo/video-overlap-merger/releases) の Assets から `video-overlap-merger-<バージョン>-linux-x86_64.AppImage` を、書き込み可能なフォルダに `video-overlap-merger.AppImage` として保存します。保存先で実行権限を付けて起動します。FFmpeg と ffprobe は `PATH` から探します。
@@ -48,7 +47,7 @@ chmod +x video-overlap-merger.AppImage
 ./video-overlap-merger.AppImage
 ```
 
-以前の Linux 版は ZIP を展開し、`./video-overlap-merger` を実行します。
+以前の Linux 版は gstreamer1.0-plugins-good と gstreamer1.0-libav をインストールし、ZIP を展開して `./video-overlap-merger` を実行します。
 
 ### アプリ内更新
 
