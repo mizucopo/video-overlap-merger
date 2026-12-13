@@ -162,7 +162,6 @@ fn incompatible(step: Step, stderr: &str) -> bool {
         "disk quota",
         "read-only file system",
         "file too large",
-        "input/output error",
         "error writing",
         "error closing",
         "could not write header",
@@ -171,11 +170,13 @@ fn incompatible(step: Step, stderr: &str) -> bool {
     ]) {
         return false;
     }
-    // Device permissions and missing driver libraries can produce OS errors
-    // too. These failures occur before FFmpeg opens the destination.
+    // Creating the VA-API device can itself return EIO or EACCES, before
+    // FFmpeg opens any media file. Do not confuse that with a storage error.
     if matches!(step, Step::Encode)
         && has(&[
             "device creation failed",
+            "failed to initialise vaapi connection",
+            "for option 'vaapi_device'",
             "cannot load libcuda",
             "no va display",
             "unknown encoder",
@@ -186,12 +187,18 @@ fn incompatible(step: Step, stderr: &str) -> bool {
         return true;
     }
     if has(&[
+        "input/output error",
         "permission denied",
         "operation not permitted",
         "no such file or directory",
         "error opening output file",
         "error opening file",
         "stale file handle",
+        // The final mux maps video to stream 0:0 and copied audio to 0:1.
+        "output stream 0:1",
+        "[aost#",
+        "[aist#",
+        "decoding stream #0:1",
     ]) {
         return false;
     }
@@ -214,7 +221,8 @@ fn incompatible(step: Step, stderr: &str) -> bool {
                 ])
         }
         Step::Mux | Step::Verify => has(&[
-            "non-monotonic",
+            "non-monotonous dts", // FFmpeg 4.4 on Ubuntu 22.04
+            "non-monotonic dts",
             "non monotonically increasing",
             "invalid dts",
             "invalid data found when processing input",
@@ -239,11 +247,31 @@ fn distinguishes_hardware_and_bitstream_failures_from_io_failures() {
     ));
     assert!(incompatible(
         Step::Encode,
+        "Device creation failed: -5.\nFailed to set value '/dev/dri/renderD128' for option 'vaapi_device': Input/output error"
+    ));
+    assert!(!incompatible(
+        Step::Encode,
+        "[h264_vaapi @ 0x1] Error writing trailer: Input/output error"
+    ));
+    assert!(incompatible(
+        Step::Encode,
         "Unknown encoder 'h264_vaapi'\nError opening output files: Encoder not found"
     ));
     assert!(incompatible(
         Step::Mux,
         "Non-monotonic DTS; previous: 2900, current: 2800"
+    ));
+    assert!(incompatible(
+        Step::Mux,
+        "Non-monotonous DTS in output stream 0:0; previous: 2900, current: 2800; aborting."
+    ));
+    assert!(!incompatible(
+        Step::Mux,
+        "Non-monotonous DTS in output stream 0:1; previous: 2900, current: 2800; aborting."
+    ));
+    assert!(!incompatible(
+        Step::Mux,
+        "[aost#0:1/copy @ 0x1] Non-monotonic DTS; previous: 2900, current: 2800"
     ));
     assert!(incompatible(
         Step::Verify,
