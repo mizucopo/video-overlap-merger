@@ -1,6 +1,6 @@
 # Video Overlap Merger
 
-指定フォルダの動画を比較し、重複区間を一度だけ残しながら、各動画の固有区間を 1 本にまとめる macOS・Linux アプリです。
+指定フォルダの動画を比較し、重複区間を一度だけ残しながら、各動画の固有区間を 1 本にまとめる macOS・Windows・Linux アプリです。
 
 ## 配布版を使う
 
@@ -21,6 +21,15 @@ FFmpeg と ffprobe は依存関係としてインストールされるため、�
 3. ZIP を展開して `Video Overlap Merger.app` を開きます。
 
 どちらの配布版もアドホック署名です。macOS が初回起動時に確認を求める場合は、配布元が信頼できることを確認してから、Apple の案内に沿って開いてください。 [Mac でアプリを安全に開く](https://support.apple.com/en-us/102445)
+
+### Windows（x64・ARM64）
+
+1. [FFmpeg Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) で、x64 は `win64-gpl`、ARM64 は `winarm64-gpl` の ZIP を選びます。CI では H.264（`libx264`）と AAC に対応する FFmpeg 8.1 系を使っています。
+2. ZIP を展開し、`ffmpeg.exe` と `ffprobe.exe` のある `bin` フォルダをユーザー環境変数 `Path` に追加します。新しい PowerShell で `ffmpeg -version` と `ffprobe -version` を確認してください。
+3. [GitHub Releases](https://github.com/mizucopo/video-overlap-merger/releases) で Windows 版を含むリリースの Assets から、`video-overlap-merger-<バージョン>-windows-x64.zip` または `video-overlap-merger-<バージョン>-windows-arm64.zip` をダウンロードします。展開して `video-overlap-merger.exe` を開きます。
+4. WebView2 Runtime がない場合は、[Microsoft の配布ページ](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/#download)から Evergreen Runtime をインストールしてください。
+
+ファイルの同一性確認と上書きしない書き出しのため、動画の読み込みと保存には NTFS のフォルダを使用してください。クラウド同期のプレースホルダーなどの再解析ポイントは検索から除外し、警告に表示します。
 
 ### Linux（x86_64）
 
@@ -71,7 +80,7 @@ npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
 
 オンにすると、「方式を確認」でつなぎ目だけの再エンコードと判定されたときに、その部分の映像に限って GPU を使います。無劣化コピーを優先し、全編再エンコードが必要な場合は引き続き保留します。検索、プレビュー、音声処理には影響しません。
 
-macOS では VideoToolbox、Linux では NVENC または VA-API に対応した FFmpeg とデバイスが必要です。H.264 のつなぎ目を高画質設定で処理し、映像形式、色設定、フレーム数、時刻を検証します。非対応の場合や GPU での処理・検証に失敗した場合は、同じつなぎ目を CPU で処理します。「書き出し結果」に使用したエンコーダーと、CPU に切り替えた場合はその理由を表示します。中止や保存先のエラーでは再試行しません。
+macOS では VideoToolbox、Windows では NVENC、Linux では NVENC または VA-API に対応した FFmpeg とデバイスが必要です。H.264 のつなぎ目を高画質設定で処理し、映像形式、色設定、フレーム数、時刻を検証します。非対応の場合や GPU での処理・検証に失敗した場合は、同じつなぎ目を CPU で処理します。「書き出し結果」に使用したエンコーダーと、CPU に切り替えた場合はその理由を表示します。中止や保存先のエラーでは再試行しません。
 
 ### 検索と書き出しの進捗
 
@@ -81,7 +90,7 @@ macOS では VideoToolbox、Linux では NVENC または VA-API に対応した 
 
 検索中に Esc を押すと「一時停止」か「中止」を選べます。書き出し中は Esc から「中止」を選べます。ダイアログを Esc、×、または「キャンセル」で閉じると処理が続きます。書き出しを中止した場合は元動画と既存ファイルを保持します。
 
-検索データは端末内の SQLite に保存します。macOS では `~/Library/Application Support/dev.mizu.video-overlap-merger/`、Linux では `$XDG_DATA_HOME/dev.mizu.video-overlap-merger/`（既定は `~/.local/share/dev.mizu.video-overlap-merger/`）にあります。保存済みの結果や再開に必要なデータを保持しながら、使われなくなったデータを約 1 週間ごとに整理します。
+検索データは端末内の SQLite に保存します。macOS では `~/Library/Application Support/dev.mizu.video-overlap-merger/`、Windows では `%LOCALAPPDATA%\dev.mizu.video-overlap-merger\`、Linux では `$XDG_DATA_HOME/dev.mizu.video-overlap-merger/`（既定は `~/.local/share/dev.mizu.video-overlap-merger/`）にあります。保存済みの結果や再開に必要なデータを保持しながら、使われなくなったデータを約 1 週間ごとに整理します。
 
 重複検索は映像から候補を推定します。繰り返しや静止画の多い映像では、短い固有場面も比較プレビューで確認してください。各動画の既定の映像・音声トラックを比較と結合に使います。
 

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -101,8 +102,12 @@ pub(crate) fn inventory(
                 ),
             });
         }
-        let device = metadata.dev();
-        if parent_device.is_some_and(|parent| parent != device)
+        #[cfg(unix)]
+        let device = Some(metadata.dev());
+        #[cfg(windows)]
+        let device = None::<u64>;
+        if parent_device.is_some()
+            && parent_device != device
             && let Some(signature) = network_mount(&directory).map_err(WalkError::at(&directory))?
         {
             nested_mounts.insert(directory.clone(), signature);
@@ -112,9 +117,31 @@ pub(crate) fn inventory(
             check_stopped(stopped).map_err(WalkError::at(&directory))?;
             let child = child.map_err(WalkError::at(&directory))?;
             let path = child.path();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                };
+                // Read directory-entry attributes before opening a cloud placeholder.
+                // A later identity check still rejects a replacement with a reparse point.
+                let attributes = child
+                    .metadata()
+                    .map_err(WalkError::at(&path))?
+                    .file_attributes();
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 || is_video(&path) {
+                        warnings.push(format!(
+                            "{}: 再解析ポイントのため検索対象から除外しました。",
+                            path.display()
+                        ));
+                    }
+                    continue;
+                }
+            }
             let kind = child.file_type().map_err(WalkError::at(&path))?;
             if kind.is_dir() && !is_quarantine(&path) {
-                pending.push((path, Some(device)));
+                pending.push((path, device));
             } else if kind.is_file() && is_video(&path) {
                 if path.to_str().is_none() {
                     warnings.push(format!(
@@ -726,6 +753,43 @@ mod tests {
             vec![wanted.canonicalize().unwrap()],
         );
         assert!(warnings.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_skips_reparse_points_and_keeps_other_videos() {
+        let fixture = tempfile::tempdir().unwrap();
+        let chosen = fixture.path().join("chosen");
+        let other = fixture.path().join("external");
+        fs::create_dir(&chosen).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("outside.mp4"), b"").unwrap();
+        let wanted = chosen.join("local.mp4");
+        fs::write(&wanted, b"").unwrap();
+
+        // A directory junction needs neither developer mode nor symlink privileges.
+        let created = std::process::Command::new("cmd.exe")
+            .current_dir(fixture.path())
+            .args(["/d", "/c", "mklink", "/J", r"chosen\link", "external"])
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+
+        let mut warnings = Vec::new();
+        let files = inventory(
+            std::slice::from_ref(&chosen),
+            &mut warnings,
+            &mut BTreeMap::new(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            files.into_keys().collect::<Vec<_>>(),
+            [wanted.canonicalize().unwrap()]
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("link"));
+        assert!(FileIdentity::read(&chosen.join("link")).is_err());
     }
 
     #[test]

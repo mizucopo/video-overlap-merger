@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  destinationFolder,
   groupsOf,
   hasMissingAudioChoice,
   range,
@@ -19,6 +20,19 @@ const video = (id: number): Video => ({
 });
 
 describe("timeline", () => {
+  it.each([
+    ["/Movies/旅.mp4", "/Movies"],
+    ["/clip.mp4", "/"],
+    ["/Movies/name\\part.mp4", "/Movies"],
+    ["C:\\動画\\旅.mp4", "C:\\動画"],
+    ["D:\\clip.mp4", "D:\\"],
+    ["\\\\server\\share\\clip.mp4", "\\\\server\\share"],
+    ["\\\\?\\D:\\clip.mp4", "D:\\"],
+    ["\\\\?\\UNC\\server\\share\\clip.mp4", "\\\\server\\share"],
+  ])("shows the base video's folder for %s", (path, expected) => {
+    expect(destinationFolder(path)).toBe(expected);
+  });
+
   it("groups separately connected chains and omits videos without matches", () => {
     const groups = groupsOf({
       videos: [0, 1, 2, 3, 4, 5].map(video),

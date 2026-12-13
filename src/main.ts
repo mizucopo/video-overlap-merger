@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 import { bindGpuPreference } from "./lib/gpu-preference.js";
 import {
+  destinationFolder,
   groupsOf,
   hasMissingAudioChoice,
   range,
@@ -97,6 +98,7 @@ const state = {
   destination: null as string | null,
   assessment: null as Assessment | null,
   completed: null as ExportResult | null,
+  organizationAvailable: false,
   originals: [] as Video[],
   confirmed: false,
   outputPlayed: false,
@@ -183,8 +185,14 @@ function updateActions(): void {
   button("assess").disabled = !ready;
   button("export").disabled = !ready || !state.assessment || state.assessment.mode === "hold";
   button("load-output").disabled = state.busy || searchCommandRunning || !state.completed;
+  button("confirm-output").hidden = !state.organizationAvailable;
   button("confirm-output").disabled =
-    !complete || state.busy || state.confirmed || !state.outputPlayed;
+    !state.organizationAvailable ||
+    !complete ||
+    state.busy ||
+    state.confirmed ||
+    !state.outputPlayed;
+  html("quarantine").hidden = !state.organizationAvailable;
   for (const action of document.querySelectorAll<HTMLButtonElement>("#original-list button")) {
     action.disabled = !complete || state.busy;
   }
@@ -232,7 +240,7 @@ function renderGroups(): void {
   const pending = isPending(phase);
   html("partial-results").hidden = !pending;
   html("timeline-empty").textContent = pending
-    ? "結合と元動画の整理は検索完了後にできます。"
+    ? "結合は検索完了後にできます。"
     : "一致区間と結合後の並びを確認できます。";
   html("candidate-title").textContent =
     phase && phase !== "idle"
@@ -542,7 +550,7 @@ function selection(): Choice[] {
 function renderDestination(): void {
   const basis = Number(select("basis").value);
   const path = state.group?.videos.find(({ id }) => id === basis)?.path;
-  const parent = path?.slice(0, path.lastIndexOf("/")) ?? "";
+  const parent = path ? destinationFolder(path) : "";
   html("destination").textContent = state.destination || parent || "基準動画と同じフォルダ";
   button("reset-destination").hidden = state.destination === null;
 }
@@ -888,7 +896,7 @@ async function loadComparison(): Promise<void> {
 
 function renderCompleted(): void {
   html("completed").hidden = !state.completed;
-  html("originals").hidden = !state.confirmed;
+  html("originals").hidden = !state.organizationAvailable || !state.confirmed;
   if (!state.completed) {
     return;
   }
@@ -897,6 +905,9 @@ function renderCompleted(): void {
   const encoder = html("export-encoder");
   encoder.hidden = !state.completed.encoder;
   encoder.textContent = state.completed.encoder;
+  if (!state.organizationAvailable || !state.confirmed) {
+    return;
+  }
   const list = html("original-list");
   list.replaceChildren(
     ...state.originals.map((video) => {
@@ -1125,6 +1136,9 @@ click("load-output", "書き出し結果のプレビューを準備中…", asyn
   status("書き出し結果を再生できます。");
 });
 click("confirm-output", "書き出し結果を確認中…", async () => {
+  if (!state.organizationAvailable) {
+    return;
+  }
   await invoke("confirm_output");
   state.confirmed = true;
   renderCompleted();
@@ -1172,7 +1186,7 @@ window.addEventListener("blur", () => {
   escapeTarget = null;
 });
 required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) => {
-  if ((event.currentTarget as HTMLDetailsElement).open) {
+  if (state.organizationAvailable && (event.currentTarget as HTMLDetailsElement).open) {
     void run("退避済みの動画を確認中…", async () => {
       await refreshQuarantine();
       status("退避済みの動画を確認しました。");
@@ -1182,4 +1196,11 @@ required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) =>
 
 renderGroups();
 updateActions();
+void invoke<boolean>("organization_available").then(
+  (available) => {
+    state.organizationAvailable = available;
+    updateActions();
+  },
+  (error: unknown) => status(errorMessage(error), true),
+);
 void pollSearch();

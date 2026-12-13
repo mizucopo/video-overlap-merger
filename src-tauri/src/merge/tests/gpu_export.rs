@@ -1,7 +1,5 @@
 use super::*;
 use std::cell::Cell;
-use std::os::unix::process::ExitStatusExt;
-use std::process::ExitStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scenario {
@@ -20,7 +18,7 @@ fn simulate(command: &mut Command, scenario: Scenario) -> io::Result<Output> {
     let args = command.get_args().collect::<Vec<_>>();
     if args.iter().any(|arg| *arg == "-encoders") {
         return Ok(Output {
-            status: ExitStatus::from_raw(0),
+            status: gpu::test_status(0),
             stdout: if scenario == Scenario::Unavailable {
                 b" V..... libx264\n".to_vec()
             } else {
@@ -45,7 +43,7 @@ fn simulate(command: &mut Command, scenario: Scenario) -> io::Result<Output> {
                 "Error while opening encoder"
             };
             return Ok(Output {
-                status: ExitStatus::from_raw(1 << 8),
+                status: gpu::test_status(1),
                 stdout: vec![],
                 stderr: message.as_bytes().to_vec(),
             });

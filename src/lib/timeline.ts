@@ -7,6 +7,19 @@ export interface Video {
   height: number;
 }
 
+export function destinationFolder(path: string): string {
+  // Rust canonicalizes Windows paths with a verbatim drive or UNC prefix.
+  const normal = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
+  const separator = normal.startsWith("/") ? "/" : "\\";
+  const end = normal.lastIndexOf(separator);
+  if (end < 0) {
+    return "";
+  }
+  return end === 0 || /^[a-z]:\\[^\\]+$/i.test(normal)
+    ? normal.slice(0, end + 1)
+    : normal.slice(0, end);
+}
+
 export interface Overlap {
   a: number;
   b: number;
