@@ -1,4 +1,5 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { startUpdater } from "./lib/updater.js";
 
 import { bindGpuPreference } from "./lib/gpu-preference.js";
 import {
@@ -155,6 +156,7 @@ async function run(message: string, action: () => Promise<void>): Promise<void> 
 }
 
 function updateActions(): void {
+  refreshUpdater();
   const phase = searchSnapshot?.phase;
   const pending = isPending(phase);
   const complete = searchIsComplete();
@@ -475,6 +477,7 @@ function interruptibleOperation(): number | "export" | null {
 
 async function showOperationDialog(target: number | "export"): Promise<void> {
   operationDialogOpen = true;
+  refreshUpdater();
   try {
     const changed = await invoke<boolean>("show_operation_dialog", {
       searchAttempt: target === "export" ? null : target,
@@ -487,6 +490,7 @@ async function showOperationDialog(target: number | "export"): Promise<void> {
     status(errorMessage(error), true);
   } finally {
     operationDialogOpen = false;
+    refreshUpdater();
     prepareCompletedSelection();
   }
 }
@@ -1194,6 +1198,18 @@ required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) =>
   }
 });
 
+const refreshUpdater = startUpdater(() => {
+  const phase = searchSnapshot?.phase;
+  return (
+    state.busy ||
+    searchControlsBlocked() ||
+    operationDialogOpen ||
+    state.group !== null ||
+    phase === "running" ||
+    phase === "pausing" ||
+    phase === "cancelling"
+  );
+});
 renderGroups();
 updateActions();
 void invoke<boolean>("organization_available").then(

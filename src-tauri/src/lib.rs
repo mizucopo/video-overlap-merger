@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod appimage;
 mod archive;
 mod media;
 mod merge;
@@ -6,6 +8,9 @@ mod operation_dialog;
 mod scan;
 mod search;
 mod search_store;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod update_commands;
+pub mod update_policy;
 
 use std::{
     collections::HashMap,
@@ -30,6 +35,7 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 use tempfile::TempDir;
+use update_policy::UpdateGate;
 
 #[derive(Default)]
 struct Session {
@@ -95,7 +101,9 @@ where
     T: Send + 'static,
     F: FnOnce(&AppHandle, &mut Session) -> Result<T, String> + Send + 'static,
 {
+    let work = app.state::<UpdateGate>().begin_work()?;
     spawn_blocking(move || {
+        let _work = work;
         let state = app.state::<Mutex<Session>>();
         let mut session = state.lock().map_err(|error| error.to_string())?;
         operation(&app, &mut session)
@@ -113,6 +121,14 @@ fn directory(path: &Path) -> Result<PathBuf, String> {
 }
 
 type SearchState = Result<Arc<Search>, String>;
+
+// The search can outlive its command or resume on a reconnected volume.
+fn spawn_search(search: Arc<Search>, run: search_store::Run, work: impl Send + 'static) {
+    spawn_blocking(move || {
+        let _work = work;
+        search.work(run);
+    });
+}
 
 fn get_search(app: &AppHandle) -> SearchState {
     app.state::<SearchState>().inner().clone()
@@ -161,10 +177,11 @@ async fn search_start(app: AppHandle, minimum: f64) -> Result<(), String> {
             || (search.folders(), None),
             |folders| (folders.paths, Some(folders.mounts)),
         );
+        let work = app.state::<UpdateGate>().begin_work()?;
         let run = search.start(&folders, minimum, mounts)?;
         session.folders = None;
         session.plan = None;
-        spawn_blocking(move || search.work(run));
+        spawn_search(search, run, work);
         Ok(())
     })
     .await
@@ -174,9 +191,10 @@ async fn search_start(app: AppHandle, minimum: f64) -> Result<(), String> {
 async fn search_resume(app: AppHandle) -> Result<(), String> {
     with_session(app, |app, session| {
         let search = get_search(app)?;
+        let work = app.state::<UpdateGate>().begin_work()?;
         let run = search.resume()?;
         session.plan = None;
-        spawn_blocking(move || search.work(run));
+        spawn_search(search, run, work);
         Ok(())
     })
     .await
@@ -184,14 +202,19 @@ async fn search_resume(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn search_pause(app: AppHandle) -> Result<(), String> {
+    let _work = app.state::<UpdateGate>().begin_work()?;
     get_search(&app)?.pause(None).map(|_| ())
 }
 
 #[tauri::command]
 async fn search_cancel(app: AppHandle) -> Result<(), String> {
-    spawn_blocking(move || get_search(&app)?.cancel(None).map(|_| ()))
-        .await
-        .map_err(|error| error.to_string())?
+    let work = app.state::<UpdateGate>().begin_work()?;
+    spawn_blocking(move || {
+        let _work = work;
+        get_search(&app)?.cancel(None).map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -201,6 +224,7 @@ async fn show_operation_dialog(
     window: tauri::WebviewWindow,
     search_attempt: Option<u64>,
 ) -> Result<bool, String> {
+    let work = app.state::<UpdateGate>().begin_work()?;
     if let Some(attempt) = search_attempt {
         let search = get_search(&app)?;
         let active = Arc::clone(&search);
@@ -211,10 +235,13 @@ async fn show_operation_dialog(
             |_| true,
         )
         .await?;
-        return spawn_blocking(move || match action {
-            Some(Action::Pause) => search.pause(Some(attempt)),
-            Some(Action::Cancel) => search.cancel(Some(attempt)),
-            None => Ok(false),
+        return spawn_blocking(move || {
+            let _work = work;
+            match action {
+                Some(Action::Pause) => search.pause(Some(attempt)),
+                Some(Action::Cancel) => search.cancel(Some(attempt)),
+                None => Ok(false),
+            }
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -320,8 +347,16 @@ async fn reset_destination(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn gpu_available() -> bool {
-    spawn_blocking(merge::gpu_available).await.unwrap_or(false)
+async fn gpu_available(app: AppHandle) -> bool {
+    let Ok(work) = app.state::<UpdateGate>().begin_work() else {
+        return false;
+    };
+    spawn_blocking(move || {
+        let _work = work;
+        merge::gpu_available()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -657,8 +692,12 @@ async fn delete_quarantine(app: AppHandle, id: String, confirmation: String) -> 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default()
+        .manage(UpdateGate::default())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .on_window_event(|window, event| {
             // On Linux a desktop portal update can override the initial GTK theme.
             if matches!(event, tauri::WindowEvent::ThemeChanged(tauri::Theme::Dark)) {
@@ -678,12 +717,15 @@ pub fn run() {
                     let maintenance_interval = Duration::from_secs(5 * 60);
                     let mut next_maintenance = Instant::now();
                     loop {
-                        if let Some(run) = search.resume_if_connected() {
-                            let search = Arc::clone(&search);
-                            spawn_blocking(move || search.work(run));
+                        let gate = app.state::<UpdateGate>();
+                        if let Ok(work) = gate.begin_work()
+                            && let Some(run) = search.resume_if_connected()
+                        {
+                            spawn_search(Arc::clone(&search), run, work);
                         }
                         let session = app.state::<Mutex<Session>>();
                         if Instant::now() >= next_maintenance
+                            && let Ok(_work) = gate.begin_work()
                             && let Ok(_idle) = session.try_lock()
                         {
                             if let Err(error) = search.maintain() {
@@ -699,6 +741,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::should_offer_update,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::skip_update,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::download_update,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::install_update,
             pick_folders,
             search_state,
             search_start,

@@ -18,7 +18,7 @@ FFmpeg と ffprobe は依存関係としてインストールされるため、�
 
 1. FFmpeg と ffprobe を別途インストールします。Homebrew で用意する場合は `brew install ffmpeg` を実行します。
 2. GitHub Releases の Assets から `video-overlap-merger-<バージョン>-macos-arm64.zip` をダウンロードします。 [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest)
-3. ZIP を展開して `Video Overlap Merger.app` を開きます。
+3. ZIP を展開し、`Video Overlap Merger.app` を「アプリケーション」フォルダに移してから開きます。
 
 どちらの配布版もアドホック署名です。macOS が初回起動時に確認を求める場合は、配布元が信頼できることを確認してから、Apple の案内に沿って開いてください。 [Mac でアプリを安全に開く](https://support.apple.com/en-us/102445)
 
@@ -38,10 +38,21 @@ Ubuntu 22.04 x86_64 でビルドしています。デスクトップ環境に We
 ```sh
 sudo apt update
 sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 ffmpeg \
-  gstreamer1.0-plugins-good gstreamer1.0-libav unzip
+  gstreamer1.0-plugins-good gstreamer1.0-libav libfuse2
 ```
 
-GitHub Releases の Assets から `video-overlap-merger-<バージョン>-linux-x86_64.zip` をダウンロードし、展開したディレクトリで `./video-overlap-merger` を実行します。ZIP には実行ファイルと依存ライブラリのライセンス文書が入っています。FFmpeg と ffprobe は `PATH` から探します。 [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest)
+[GitHub Releases](https://github.com/mizucopo/video-overlap-merger/releases) の Assets から `video-overlap-merger-<バージョン>-linux-x86_64.AppImage` を、書き込み可能なフォルダに `video-overlap-merger.AppImage` として保存します。保存先で実行権限を付けて起動します。FFmpeg と ffprobe は `PATH` から探します。
+
+```sh
+chmod +x video-overlap-merger.AppImage
+./video-overlap-merger.AppImage
+```
+
+以前の Linux 版は ZIP を展開し、`./video-overlap-merger` を実行します。
+
+### アプリ内更新
+
+Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい安定版を確認します。「更新して再起動」を選ぶと署名を確認して適用します。「あとで」を選ぶと次回起動時に再確認し、「このバージョンはスキップ」を選ぶと次の新版まで通知を止めます。Windows 版とアプリ内更新に未対応の旧版は GitHub Releases から手動で入れ替えてください。
 
 ## macOS での開発・起動
 
