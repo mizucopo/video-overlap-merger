@@ -498,6 +498,9 @@ summary {
   position: sticky;
   bottom: 0;
   z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 1rem;
   border-top: 1px solid var(--border);
   background: var(--panel);
   padding: 0.7rem 1.25rem;
@@ -505,6 +508,16 @@ summary {
 }
 .status-bar[data-error] #status {
   color: var(--error);
+}
+.search-status,
+#status,
+#warnings {
+  grid-column: 1;
+}
+#app-version {
+  grid-column: 2;
+  align-self: end;
+  white-space: nowrap;
 }
 .search-status {
   display: flex;
