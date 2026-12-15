@@ -55,7 +55,7 @@ Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい
 
 ## macOS での開発・起動
 
-Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg が必要です。Apple Silicon と Intel の Homebrew の標準パス、および `PATH` から `ffmpeg` と `ffprobe` を探します。
+Node.js 26（[.node-version](.node-version)）、Rust stable、Xcode Command Line Tools、FFmpeg が必要です。Apple Silicon と Intel の Homebrew の標準パス、および `PATH` から `ffmpeg` と `ffprobe` を探します。
 
 ```sh
 brew install ffmpeg
