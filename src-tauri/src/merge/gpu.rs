@@ -231,17 +231,52 @@ enum Diagnostic {
     Other,
 }
 
+fn encoder_failure(line: &str) -> bool {
+    [
+        "device creation failed",
+        "failed to initialise vaapi connection",
+        "for option 'vaapi_device'",
+        "cannot load libcuda",
+        "cannot load nvcuda.dll",
+        "cannot load nvencodeapi64.dll",
+        "error while opening encoder",
+        "error submitting video frame to the encoder",
+        "error encoding a frame:",
+        "error flushing encoder:",
+        "video encoding failed",
+        "cannot create compression session",
+        "no va display",
+        "unknown encoder",
+        "unrecognized option",
+        "error selecting an encoder",
+    ]
+    .iter()
+    .any(|s| line.contains(s))
+}
+
 // Only retry positive encoder/bitstream diagnostics. FFmpeg may append a
 // generic errno to a device error, or print a filename containing encoder text.
 fn diagnostic(step: Step, stderr: &str) -> Diagnostic {
     let message = stderr.to_ascii_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|s| message.contains(s));
+    let opening_file = |line: &str| {
+        line.contains("error opening output")
+            || line.contains("error opening file")
+            // FFmpeg 4.4 can print just "<absolute path>: <errno>".
+            || (matches!(step, Step::Encode) && Path::new(line).has_root())
+    };
+    let open_failed = message.lines().any(opening_file);
     let io_error = has(&[
         "input/output error",
         "permission denied",
         "operation not permitted",
         "no such file or directory",
         "stale file handle",
+    ]);
+    let mux_error = has(&[
+        "error muxing a packet",
+        "error submitting a packet to the muxer",
+        "av_interleaved_write_frame",
     ]);
     if has(&[
         "no space left",
@@ -253,36 +288,28 @@ fn diagnostic(step: Step, stderr: &str) -> Diagnostic {
         "could not write header",
         "file exists",
         "not overwriting",
-    ]) || (io_error && has(&["error opening output", "error opening file"]))
+    ]) || (io_error && (open_failed || mux_error))
     {
         return Diagnostic::Storage;
     }
     if matches!(step, Step::Encode) && has(&["error opening input"]) {
         return Diagnostic::Other;
     }
-    // Device and encoder initialization can themselves return EIO or EACCES.
+    // FFmpeg can also report an output-open failure after an unknown encoder.
+    // Trust only an independent encoder diagnostic, even for EIO or EACCES.
     if matches!(step, Step::Encode)
-        && has(&[
-            "device creation failed",
-            "failed to initialise vaapi connection",
-            "for option 'vaapi_device'",
-            "cannot load libcuda",
-            "cannot load nvcuda.dll",
-            "cannot load nvencodeapi64.dll",
-            "error while opening encoder",
-            "cannot create compression session",
-            "no va display",
-            "unknown encoder",
-            "unrecognized option",
-            "error selecting an encoder",
-        ])
+        && message
+            .lines()
+            .filter(|line| !opening_file(line))
+            .any(encoder_failure)
     {
         return Diagnostic::Incompatible;
     }
+    if open_failed {
+        return Diagnostic::Storage;
+    }
     if io_error
         || has(&[
-            "error opening output file",
-            "error opening file",
             // The final mux maps video to stream 0:0 and copied audio to 0:1.
             "output stream 0:1",
             "[aost#",
@@ -299,7 +326,6 @@ fn diagnostic(step: Step, stderr: &str) -> Diagnostic {
             "[h264_vaapi @",
             "error setting option",
             "error initializing output stream",
-            "error submitting video frame to the encoder",
             "error encoding",
             "failed to initialise vaapi",
             "hwupload @",
@@ -331,11 +357,30 @@ fn distinguishes_hardware_and_bitstream_failures_from_io_failures() {
         |step, stderr: &str| matches!(diagnostic(step, stderr), Diagnostic::Incompatible);
     assert!(!incompatible(
         Step::Encode,
+        "/tmp/unknown encoder/video-1.mp4: Permission denied"
+    ));
+    assert!(!incompatible(
+        Step::Encode,
         "Error opening output file /tmp/unknown encoder/video-1.mp4: Permission denied"
+    ));
+    assert!(!incompatible(
+        Step::Encode,
+        "[out#0/mp4 @ 0x1] Error opening output /tmp/unknown encoder/video-1.mp4: Not a directory\n\
+         Error opening output file /tmp/unknown encoder/video-1.mp4.\n\
+         Error opening output files: Not a directory"
     ));
     assert!(incompatible(
         Step::Encode,
         "[h264_videotoolbox @ 0x1] Cannot create compression session\nError while filtering: Input/output error"
+    ));
+    assert!(incompatible(
+        Step::Encode,
+        "[h264_vaapi @ 0x1] Failed to sync to picture completion: 1\n\
+         [vost#0:0/h264_vaapi @ 0x2] Error encoding a frame: Input/output error"
+    ));
+    assert!(!incompatible(
+        Step::Encode,
+        "Error muxing a packet: Input/output error\nError flushing encoder: Input/output error"
     ));
     assert!(incompatible(
         Step::Encode,
