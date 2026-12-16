@@ -1,6 +1,6 @@
 {
   "name": "video-overlap-merger",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Video Overlap Merger",
   "private": true,
   "type": "module",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.13.0",
-    "@types/node": "^24.19.4",
+    "@types/node": "^26.6.6",
     "jsdom": "^31.0.1",
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2006",

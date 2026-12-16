@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { startUpdater } from "./lib/updater.js";
 
@@ -124,6 +125,13 @@ function searchControlsBlocked(): boolean {
 
 function searchIsComplete(): boolean {
   return searchSnapshot?.phase === "complete" && !searchControlsBlocked();
+}
+
+async function showAppVersion(): Promise<void> {
+  const version = await getVersion().catch(() => null);
+  if (version) {
+    html("app-version").textContent = `バージョン ${version}`;
+  }
 }
 
 function status(message: string, error = false): void {
@@ -1198,6 +1206,7 @@ required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) =>
   }
 });
 
+void showAppVersion();
 const refreshUpdater = startUpdater(() => {
   const phase = searchSnapshot?.phase;
   return (

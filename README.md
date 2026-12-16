@@ -51,11 +51,13 @@ chmod +x video-overlap-merger.AppImage
 
 ### アプリ内更新
 
+起動中のバージョンはメイン画面の右下で確認できます。オフラインでも表示されます。
+
 Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい安定版を確認します。「更新して再起動」を選ぶと署名を確認して適用します。「あとで」を選ぶと次回起動時に再確認し、「このバージョンはスキップ」を選ぶと次の新版まで通知を止めます。Windows 版とアプリ内更新に未対応の旧版は GitHub Releases から手動で入れ替えてください。
 
 ## macOS での開発・起動
 
-Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg が必要です。Apple Silicon と Intel の Homebrew の標準パス、および `PATH` から `ffmpeg` と `ffprobe` を探します。
+Node.js 26（[.node-version](.node-version)）、Rust stable、Xcode Command Line Tools、FFmpeg が必要です。Apple Silicon と Intel の Homebrew の標準パス、および `PATH` から `ffmpeg` と `ffprobe` を探します。
 
 ```sh
 brew install ffmpeg
