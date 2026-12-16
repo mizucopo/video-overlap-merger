@@ -1386,15 +1386,19 @@ fn run_output(command: &mut Command, run: &RunCommand<'_>) -> Result<Output, Str
 
 fn check_status(command: &Command, result: Output) -> Result<Output, String> {
     if !result.status.success() {
-        let message = String::from_utf8_lossy(&result.stderr);
-        let tail: Vec<_> = message.lines().rev().take(4).collect();
-        let details = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-        return Err(format!(
-            "{} の処理に失敗しました。{details}",
-            command.get_program().to_string_lossy()
-        ));
+        return Err(command_error(command, &result));
     }
     Ok(result)
+}
+
+fn command_error(command: &Command, result: &Output) -> String {
+    let message = String::from_utf8_lossy(&result.stderr);
+    let tail: Vec<_> = message.lines().rev().take(4).collect();
+    let details = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    format!(
+        "{} の処理に失敗しました。{details}",
+        command.get_program().to_string_lossy()
+    )
 }
 
 #[cfg(test)]
@@ -1565,6 +1569,18 @@ mod tests {
     }
 
     fn media(root: &Path, id: usize, size: &str, duration: u8, gop: u8, tone: u16) -> Video {
+        media_with_options(root, id, size, duration, gop, tone, &[])
+    }
+
+    fn media_with_options(
+        root: &Path,
+        id: usize,
+        size: &str,
+        duration: u8,
+        gop: u8,
+        tone: u16,
+        options: &[&str],
+    ) -> Video {
         let path = root.join(format!("{id}.mp4"));
         command_output(
             ffmpeg()
@@ -1577,6 +1593,7 @@ mod tests {
                 .args(["-c:v", "libx264", "-g"])
                 .arg(gop.to_string())
                 .args(["-sc_threshold", "0", "-c:a", "aac"])
+                .args(options)
                 .arg(&path),
         )
         .unwrap();
@@ -1909,9 +1926,13 @@ mod tests {
         let available = gpu_available();
         eprintln!("GPU available: {available}");
         let work = working_directory(&std::env::temp_dir()).unwrap();
+        let color = [
+            "-x264-params",
+            "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        ];
         let videos = [
-            media(work.path(), 0, "320x240", 6, 20, 440),
-            media(work.path(), 1, "320x240", 4, 20, 880),
+            media_with_options(work.path(), 0, "320x240", 6, 20, 440, &color),
+            media_with_options(work.path(), 1, "320x240", 4, 20, 880, &color),
         ];
         let seam = plan(&videos, &[overlap(0, 1, 3.0, 0.0, 3.0)], &[0, 1], false).unwrap();
         let choices = [Choice {
@@ -1919,21 +1940,69 @@ mod tests {
             video_id: Some(1),
             audio_id: Some(0),
         }];
-        let output = work.path().join("seam.mkv");
-        let staged =
-            stage_export(&videos, &seam, &choices, &output, true, &Command::output).unwrap();
-        assert!(!output.exists());
-        let (exported, _) = staged.publish().unwrap();
-        let encoder = exported.encoder.as_deref().unwrap();
-        eprintln!("{encoder}");
-        assert!(encoder.starts_with("GPU（h264_") || encoder.contains("CPU（libx264）に切り替え"));
-        assert_eq!(exported.mode, ExportMode::Seams);
-        assert_export_length(&exported, 7.0);
-        let frames = frame_hashes(&output);
-        assert_eq!(frames.len(), 70);
-        assert_eq!(frames[..20], frame_hashes(&videos[0].path)[..20]);
-        assert_eq!(frames[30..], frame_hashes(&videos[1].path));
-        assert!((105..=115).contains(&tone_crossings(&output, 4.0)));
-        assert!((215..=225).contains(&tone_crossings(&output, 6.5)));
+        let render = |enabled: bool| {
+            let output = work
+                .path()
+                .join(if enabled { "gpu.mkv" } else { "cpu.mkv" });
+            let start = std::time::Instant::now();
+            let staged =
+                stage_export(&videos, &seam, &choices, &output, enabled, &Command::output).unwrap();
+            assert!(!output.exists());
+            let (exported, _) = staged.publish().unwrap();
+            let encoder = exported.encoder.as_deref().unwrap();
+            eprintln!("{encoder}: {:?}", start.elapsed());
+            if enabled {
+                assert!(
+                    encoder.starts_with("GPU（h264_")
+                        || encoder.contains("CPU（libx264）に切り替え")
+                );
+            } else {
+                assert_eq!(encoder, "CPU（libx264）");
+            }
+            assert_eq!(exported.mode, ExportMode::Seams);
+            assert_export_length(&exported, 7.0);
+            let frames = frame_hashes(&output);
+            assert_eq!(frames.len(), 70);
+            assert_eq!(frames[..20], frame_hashes(&videos[0].path)[..20]);
+            assert_eq!(frames[30..], frame_hashes(&videos[1].path));
+            assert!((105..=115).contains(&tone_crossings(&output, 4.0)));
+            assert!((215..=225).contains(&tone_crossings(&output, 6.5)));
+            output
+        };
+        let cpu = render(false);
+        let gpu = render(true);
+        // Stream metadata describes the leading copied GOP. Check each decoded
+        // frame across the seam, plus the content and timing of the copied audio.
+        let probe_entries = |path: &Path, stream: &str, entries: &str| {
+            let result = command_output(
+                ffprobe()
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        stream,
+                        "-show_data_hash",
+                        "sha256",
+                        "-show_entries",
+                        entries,
+                        "-of",
+                        "default=noprint_wrappers=1",
+                    ])
+                    .arg(path),
+            )
+            .unwrap();
+            assert!(!result.stdout.is_empty());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let video = "frame=best_effort_timestamp_time,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries";
+        let audio = "packet=pts_time,duration_time,data_hash";
+        let frames = probe_entries(&cpu, "v:0", video);
+        let packets = probe_entries(&cpu, "a:0", audio);
+        for field in ["color_space", "color_transfer", "color_primaries"] {
+            assert_eq!(frames.matches(&format!("{field}=bt709")).count(), 70);
+        }
+        assert!(packets.contains("data_hash=SHA256:"));
+        assert_eq!(probe_entries(&gpu, "v:0", video), frames);
+        assert_eq!(probe_entries(&gpu, "a:0", audio), packets);
     }
 }
