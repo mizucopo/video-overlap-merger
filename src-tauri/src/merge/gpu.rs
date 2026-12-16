@@ -225,11 +225,24 @@ pub(super) enum Step {
     Verify,
 }
 
-// A failed process alone is not a reason to retry. Only accept positive
-// encoder/bitstream diagnostics. An interrupted run never reaches this test.
-fn incompatible(step: Step, stderr: &str) -> bool {
+enum Diagnostic {
+    Storage,
+    Incompatible,
+    Other,
+}
+
+// Only retry positive encoder/bitstream diagnostics. FFmpeg may append a
+// generic errno to a device error, or print a filename containing encoder text.
+fn diagnostic(step: Step, stderr: &str) -> Diagnostic {
     let message = stderr.to_ascii_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|s| message.contains(s));
+    let io_error = has(&[
+        "input/output error",
+        "permission denied",
+        "operation not permitted",
+        "no such file or directory",
+        "stale file handle",
+    ]);
     if has(&[
         "no space left",
         "disk quota",
@@ -240,11 +253,14 @@ fn incompatible(step: Step, stderr: &str) -> bool {
         "could not write header",
         "file exists",
         "not overwriting",
-    ]) {
-        return false;
+    ]) || (io_error && has(&["error opening output", "error opening file"]))
+    {
+        return Diagnostic::Storage;
     }
-    // Creating the VA-API device can itself return EIO or EACCES, before
-    // FFmpeg opens any media file. Do not confuse that with a storage error.
+    if matches!(step, Step::Encode) && has(&["error opening input"]) {
+        return Diagnostic::Other;
+    }
+    // Device and encoder initialization can themselves return EIO or EACCES.
     if matches!(step, Step::Encode)
         && has(&[
             "device creation failed",
@@ -253,48 +269,42 @@ fn incompatible(step: Step, stderr: &str) -> bool {
             "cannot load libcuda",
             "cannot load nvcuda.dll",
             "cannot load nvencodeapi64.dll",
+            "error while opening encoder",
+            "cannot create compression session",
             "no va display",
             "unknown encoder",
             "unrecognized option",
             "error selecting an encoder",
         ])
     {
-        return true;
+        return Diagnostic::Incompatible;
     }
-    if has(&[
-        "input/output error",
-        "permission denied",
-        "operation not permitted",
-        "no such file or directory",
-        "error opening output file",
-        "error opening file",
-        "stale file handle",
-        // The final mux maps video to stream 0:0 and copied audio to 0:1.
-        "output stream 0:1",
-        "[aost#",
-        "[aist#",
-        "decoding stream #0:1",
-    ]) {
-        return false;
+    if io_error
+        || has(&[
+            "error opening output file",
+            "error opening file",
+            // The final mux maps video to stream 0:0 and copied audio to 0:1.
+            "output stream 0:1",
+            "[aost#",
+            "[aist#",
+            "decoding stream #0:1",
+        ])
+    {
+        return Diagnostic::Other;
     }
-    match step {
-        Step::Encode => {
-            !has(&["error opening input"])
-                && has(&[
-                    "[h264_videotoolbox @",
-                    "[h264_nvenc @",
-                    "[h264_vaapi @",
-                    "error setting option",
-                    "error while opening encoder",
-                    "error initializing output stream",
-                    "error submitting video frame to the encoder",
-                    "error encoding",
-                    "cannot create compression session",
-                    "failed to initialise vaapi",
-                    "hwupload @",
-                    "no capable devices",
-                ])
-        }
+    let incompatible = match step {
+        Step::Encode => has(&[
+            "[h264_videotoolbox @",
+            "[h264_nvenc @",
+            "[h264_vaapi @",
+            "error setting option",
+            "error initializing output stream",
+            "error submitting video frame to the encoder",
+            "error encoding",
+            "failed to initialise vaapi",
+            "hwupload @",
+            "no capable devices",
+        ]),
         Step::Mux | Step::Verify => has(&[
             "non-monotonous dts", // FFmpeg 4.4 on Ubuntu 22.04
             "non-monotonic dts",
@@ -307,11 +317,26 @@ fn incompatible(step: Step, stderr: &str) -> bool {
             "h264 @",
             "h264_mp4toannexb @",
         ]),
+    };
+    if incompatible {
+        Diagnostic::Incompatible
+    } else {
+        Diagnostic::Other
     }
 }
 
 #[test]
 fn distinguishes_hardware_and_bitstream_failures_from_io_failures() {
+    let incompatible =
+        |step, stderr: &str| matches!(diagnostic(step, stderr), Diagnostic::Incompatible);
+    assert!(!incompatible(
+        Step::Encode,
+        "Error opening output file /tmp/unknown encoder/video-1.mp4: Permission denied"
+    ));
+    assert!(incompatible(
+        Step::Encode,
+        "[h264_videotoolbox @ 0x1] Cannot create compression session\nError while filtering: Input/output error"
+    ));
     assert!(incompatible(
         Step::Encode,
         "[h264_nvenc @ 0x1] Cannot load nvcuda.dll: No such file or directory"
@@ -338,7 +363,7 @@ fn distinguishes_hardware_and_bitstream_failures_from_io_failures() {
     ));
     assert!(incompatible(
         Step::Encode,
-        "Unknown encoder 'h264_vaapi'\nError opening output files: Encoder not found"
+        "Unknown encoder 'h264_vaapi'\nError opening output file video-1.mp4.\nError opening output files: Encoder not found"
     ));
     assert!(incompatible(
         Step::Mux,
@@ -382,10 +407,14 @@ pub(super) fn checked(
     let output = run_output(command, run)?;
     if let Some(step) = step
         && !output.stderr.is_empty()
-        && incompatible(step, &String::from_utf8_lossy(&output.stderr))
     {
-        // These commands log at error level. Even a successful exit with
-        // decoder errors is insufficient evidence for hardware output.
+        // At -v error an explicit write error invalidates even a zero exit.
+        // Stop here before probing a truncated file could trigger a retry.
+        match diagnostic(step, &String::from_utf8_lossy(&output.stderr)) {
+            Diagnostic::Storage => return Err(super::command_error(command, &output).into()),
+            Diagnostic::Other => return Ok(check_status(command, output)?),
+            Diagnostic::Incompatible => {}
+        }
         let reason = match step {
             Step::Encode => "エンコーダーを初期化できないか、映像の処理に失敗しました。",
             Step::Mux => "コピー区間とつなぎ目を結合できませんでした。",
