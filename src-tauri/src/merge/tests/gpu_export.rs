@@ -10,6 +10,7 @@ enum Scenario {
     MissingFrame,
     Cancelled,
     DiskFull,
+    WriteErrorOnSuccess,
 }
 
 // Exercise the real copy, mux, probe, decode and publication paths even on
@@ -32,18 +33,20 @@ fn simulate(command: &mut Command, scenario: Scenario) -> io::Result<Output> {
         .any(|arg| arg.to_string_lossy().starts_with("h264_"))
     {
         let output = Path::new(args.last().unwrap());
-        if scenario == Scenario::Cancelled {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if matches!(scenario, Scenario::DeviceFailure | Scenario::DiskFull) {
+        let failure = match scenario {
+            Scenario::Cancelled => return Err(io::ErrorKind::Interrupted.into()),
+            Scenario::DeviceFailure => Some((
+                1,
+                "Error while opening encoder\nError while filtering: Operation not permitted",
+            )),
+            Scenario::DiskFull => Some((1, "Error writing trailer: No space left on device")),
+            Scenario::WriteErrorOnSuccess => Some((0, "Error closing file: Input/output error")),
+            _ => None,
+        };
+        if let Some((code, message)) = failure {
             fs::write(output, b"partial encoding")?;
-            let message = if scenario == Scenario::DiskFull {
-                "Error writing trailer: No space left on device"
-            } else {
-                "Error while opening encoder"
-            };
             return Ok(Output {
-                status: gpu::test_status(1),
+                status: gpu::test_status(code),
                 stdout: vec![],
                 stderr: message.as_bytes().to_vec(),
             });
@@ -97,6 +100,7 @@ fn retries_only_hardware_failures_and_never_publishes_unverified_files() {
         Scenario::MissingFrame,
         Scenario::Cancelled,
         Scenario::DiskFull,
+        Scenario::WriteErrorOnSuccess,
     ] {
         let output = work.path().join(format!("{scenario:?}.mkv"));
         let cpu = Cell::new(0);
@@ -112,7 +116,10 @@ fn retries_only_hardware_failures_and_never_publishes_unverified_files() {
         });
         assert!(!output.exists());
         assert_eq!(copies.get(), 1);
-        if matches!(scenario, Scenario::Cancelled | Scenario::DiskFull) {
+        if matches!(
+            scenario,
+            Scenario::Cancelled | Scenario::DiskFull | Scenario::WriteErrorOnSuccess
+        ) {
             assert!(staged.is_err());
             assert_eq!(cpu.get(), 0);
             continue;

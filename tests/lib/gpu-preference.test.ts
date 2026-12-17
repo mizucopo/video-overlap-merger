@@ -43,6 +43,7 @@ describe("GPU preference", () => {
       expect(unavailable.checkbox.disabled).toBe(true);
       expect(unavailable.checkbox.checked).toBe(false);
       expect(unavailable.note.textContent).toContain("利用できません");
+      expect(localStorage.getItem("useGpu")).toBe(String(choice));
 
       settings = openSettings();
       await settings.ready;
@@ -51,12 +52,26 @@ describe("GPU preference", () => {
     }
   });
 
+  it("does not turn automatic detection into a saved choice", async () => {
+    for (const available of [false, true]) {
+      const settings = openSettings(Promise.resolve(available));
+      await settings.ready;
+      expect(settings.checkbox.checked).toBe(available);
+      expect(localStorage.getItem("useGpu")).toBeNull();
+    }
+  });
+
   it("resolves with GPU disabled if the check fails", async () => {
+    localStorage.setItem("useGpu", "false");
     const { checkbox, note, ready } = openSettings(Promise.reject(new Error("FFmpeg")));
     await ready;
     expect(checkbox.disabled).toBe(true);
     expect(checkbox.checked).toBe(false);
     expect(note.textContent).toContain("確認できません");
+    const recovered = openSettings();
+    await recovered.ready;
+    expect(recovered.checkbox.disabled).toBe(false);
+    expect(recovered.checkbox.checked).toBe(false);
   });
 
   it("keeps the current choice usable and reports a failed save without storage", async () => {
