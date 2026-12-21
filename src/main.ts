@@ -1,5 +1,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { version as buildVersion } from "../package.json";
+import { createHelp, createPreviewVolume, mountGui } from "./lib/tauri-gui.js";
 import { startUpdater } from "./lib/updater.js";
 
 import { bindGpuPreference } from "./lib/gpu-preference.js";
@@ -111,9 +113,45 @@ let searchCommandRunning = false;
 let searchUnavailable = false;
 let searchRead = Promise.resolve();
 let prepareWhenReady = false;
+let exportSequence = 0;
 let exportWriting = false;
-let operationDialogOpen = false;
-let escapeTarget: number | "export" | null = null;
+let stopAttempt: number | null | undefined;
+
+const gui = mountGui({
+  main: document.body,
+  header: html("toolbar"),
+  version: await getVersion().catch(() => buildVersion),
+  translate(message) {
+    switch (message) {
+      case "処理を中止しますか？":
+        return exportWriting
+          ? "書き出し中\n\n動画の書き出しを中止できます。"
+          : "検索を中止する\n\n今回の検索の途中結果を破棄します。前回完了した検索結果は保持します。";
+      case "続ける":
+        return "キャンセル";
+      case "中止する":
+        return exportWriting ? "中止" : "検索を中止";
+      default:
+        return message;
+    }
+  },
+});
+
+const refreshUpdater = startUpdater(
+  () => {
+    const phase = searchSnapshot?.phase;
+    return (
+      state.busy ||
+      searchControlsBlocked() ||
+      phase === "running" ||
+      phase === "pausing" ||
+      phase === "cancelling" ||
+      !!document.querySelector("dialog.gui-confirm[open]")
+    );
+  },
+  { gui },
+);
+document.addEventListener("close", refreshUpdater, true);
 
 function isPending(phase: SearchPhase | undefined): boolean {
   return phase !== undefined && phase !== "idle" && phase !== "complete";
@@ -127,11 +165,17 @@ function searchIsComplete(): boolean {
   return searchSnapshot?.phase === "complete" && !searchControlsBlocked();
 }
 
-async function showAppVersion(): Promise<void> {
-  const version = await getVersion().catch(() => null);
-  if (version) {
-    html("app-version").textContent = `バージョン ${version}`;
-  }
+function updateSearchStop(): void {
+  if (exportWriting) return;
+  const attempt = button("cancel-search").disabled ? undefined : searchSnapshot?.runningAttempt;
+  // Re-registering the action would close the prompt on every progress update.
+  if (attempt === stopAttempt) return;
+  stopAttempt = attempt;
+  gui.setStopAction(
+    attempt === undefined
+      ? undefined
+      : () => void controlSearch("search_cancel", { searchAttempt: attempt }),
+  );
 }
 
 function status(message: string, error = false): void {
@@ -146,7 +190,7 @@ function errorMessage(error: unknown): string {
 }
 
 async function run(message: string, action: () => Promise<void>): Promise<void> {
-  if (state.busy || searchCommandRunning || operationDialogOpen) {
+  if (state.busy || searchCommandRunning) {
     return;
   }
   state.busy = true;
@@ -164,7 +208,6 @@ async function run(message: string, action: () => Promise<void>): Promise<void> 
 }
 
 function updateActions(): void {
-  refreshUpdater();
   const phase = searchSnapshot?.phase;
   const pending = isPending(phase);
   const complete = searchIsComplete();
@@ -176,17 +219,15 @@ function updateActions(): void {
     complete && state.plan !== null && !state.plan.ambiguous && !state.busy && !missingAudio;
   button("choose-folders").disabled = unavailable || pending;
   input("minimum").disabled = unavailable || pending;
-  button("search").hidden = phase === "complete";
-  button("search").textContent = pending ? phaseLabels[phase ?? "idle"] : "検索";
   button("search").disabled = unavailable || pending || !state.folders.length;
-  button("repeat-search").hidden = phase !== "complete";
-  button("repeat-search").disabled = unavailable || !state.folders.length;
   button("pause-search").hidden = phase !== "running" && phase !== "pausing";
   button("pause-search").disabled = controlsBlocked || phase !== "running";
   button("resume-search").hidden = !resumable;
   button("resume-search").disabled = unavailable;
   button("cancel-search").hidden = !pending;
   button("cancel-search").disabled = controlsBlocked || !pending || phase === "cancelling";
+  updateSearchStop();
+  refreshUpdater();
   button("compare").disabled = unavailable || !state.group;
   select("pair").disabled = unavailable;
   input("include-pair").disabled = !complete || state.busy;
@@ -437,30 +478,15 @@ async function pollSearch(): Promise<void> {
   window.setTimeout(() => void pollSearch(), isPending(searchSnapshot?.phase) ? 350 : 1200);
 }
 
-async function controlSearch(command: SearchCommand, args?: { minimum: number }): Promise<void> {
-  const cancelling = command === "search_cancel";
-  const stopping = cancelling || command === "search_pause";
-  if (
-    searchControlsBlocked() ||
-    operationDialogOpen ||
-    (state.busy && !stopping) ||
-    (cancelling && required("confirm-dialog", HTMLDialogElement).open)
-  ) {
-    return;
-  }
+async function controlSearch(
+  command: SearchCommand,
+  args?: { minimum: number } | { searchAttempt: number | null },
+): Promise<void> {
+  const stopping = command === "search_cancel" || command === "search_pause";
+  if (searchControlsBlocked() || (state.busy && !stopping)) return;
   searchCommandRunning = true;
   updateActions();
   try {
-    if (
-      cancelling &&
-      !(await confirm(
-        "検索を中止する",
-        "今回の検索の途中結果を破棄します。前回完了した検索結果は保持します。",
-        "検索を中止",
-      ))
-    ) {
-      return;
-    }
     await invoke(command, args);
     status("");
     await refreshSearch(command === "search_start");
@@ -473,37 +499,34 @@ async function controlSearch(command: SearchCommand, args?: { minimum: number })
   }
 }
 
-function interruptibleOperation(): number | "export" | null {
-  if (operationDialogOpen || required("confirm-dialog", HTMLDialogElement).open) {
-    return null;
-  }
-  if (exportWriting) {
-    return "export";
-  }
-  return state.busy || searchControlsBlocked() ? null : (searchSnapshot?.runningAttempt ?? null);
+const volumes = new Map<HTMLVideoElement, ReturnType<typeof createPreviewVolume>>();
+for (const id of ["left-video", "right-video", "output-video"]) {
+  const media = player(id);
+  const volume = createPreviewVolume(media);
+  volumes.set(media, volume);
+  volume.setDisabled(true);
+  media.after(volume.element);
+  media.addEventListener("loadedmetadata", () => volume.setDisabled(false));
+  media.addEventListener("emptied", () => volume.setDisabled(true));
+  media.addEventListener("error", () => {
+    volume.setDisabled(true);
+    status("プレビューを再生できませんでした。", true);
+    updateActions();
+  });
 }
 
-async function showOperationDialog(target: number | "export"): Promise<void> {
-  operationDialogOpen = true;
-  refreshUpdater();
-  try {
-    const changed = await invoke<boolean>("show_operation_dialog", {
-      searchAttempt: target === "export" ? null : target,
-    });
-    if (changed && target !== "export") {
-      status("");
-      await refreshSearch();
-    }
-  } catch (error) {
-    status(errorMessage(error), true);
-  } finally {
-    operationDialogOpen = false;
-    refreshUpdater();
-    prepareCompletedSelection();
-  }
-}
+window.addEventListener(
+  "pagehide",
+  () => {
+    document.removeEventListener("close", refreshUpdater, true);
+    for (const volume of volumes.values()) volume.dispose();
+    gui.dispose();
+  },
+  { once: true },
+);
 
 function setPreview(element: HTMLVideoElement, preview?: PreviewContent): void {
+  volumes.get(element)?.setDisabled(true);
   const previous = element.getAttribute("src");
   if (preview === undefined) {
     element.removeAttribute("src");
@@ -638,7 +661,7 @@ function resetPlan(): void {
 }
 
 function prepareCompletedSelection(): void {
-  if (prepareWhenReady && !state.busy && !operationDialogOpen && searchIsComplete()) {
+  if (prepareWhenReady && !state.busy && searchIsComplete()) {
     prepareWhenReady = false;
     void run("結合タイムラインを計算中…", () => prepare(false));
   }
@@ -944,14 +967,30 @@ function renderCompleted(): void {
   }
 }
 
-function confirm(title: string, message: string, label: string, typed = false): Promise<boolean> {
-  const dialog = required("confirm-dialog", HTMLDialogElement);
-  html("dialog-title").textContent = title;
-  html("dialog-message").textContent = message;
-  html("dialog-typed-label").hidden = !typed;
+function confirm(
+  title: string,
+  message: string,
+  confirmLabel: string,
+  danger = true,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const dialog = gui.confirm({
+      title,
+      message,
+      confirmLabel,
+      danger,
+      onConfirm: () => resolve(true),
+    });
+    dialog.addEventListener("close", () => resolve(false), { once: true });
+  });
+}
+
+// Permanent deletion additionally requires the exact phrase checked by the backend.
+function confirmDeletion(path: string): Promise<boolean> {
+  const dialog = required("delete-dialog", HTMLDialogElement);
+  html("dialog-message").textContent = path;
   input("dialog-typed").value = "";
-  button("dialog-accept").textContent = label;
-  button("dialog-accept").disabled = typed;
+  button("dialog-accept").disabled = true;
   dialog.returnValue = "";
   dialog.showModal();
   return new Promise((resolve) => {
@@ -996,7 +1035,10 @@ async function organizeOriginal(video: Video): Promise<void> {
 async function quarantineAction(item: QuarantineItem, remove: boolean): Promise<void> {
   const action = remove ? "完全削除" : "復元";
   const path = remove ? item.retained : item.original;
-  if (!(await confirm(`退避済みの動画を${action}`, path, action, remove))) {
+  const confirmed = remove
+    ? await confirmDeletion(path)
+    : await confirm("退避済みの動画を復元", path, action, false);
+  if (!confirmed) {
     status(`${action}をキャンセルしました。`);
     return;
   }
@@ -1057,7 +1099,10 @@ required("search-form", HTMLFormElement).addEventListener("submit", (event) => {
 });
 button("pause-search").addEventListener("click", () => void controlSearch("search_pause"));
 button("resume-search").addEventListener("click", () => void controlSearch("search_resume"));
-button("cancel-search").addEventListener("click", () => void controlSearch("search_cancel"));
+button("cancel-search").addEventListener("click", () => {
+  if (document.activeElement === document.body) button("cancel-search").focus();
+  gui.confirmStop();
+});
 
 select("pair").addEventListener("change", () => setPair(Number(select("pair").value)));
 input("include-pair").addEventListener("change", () => {
@@ -1073,6 +1118,12 @@ input("include-pair").addEventListener("change", () => {
   void run("一致区間を反映しています…", () => prepare(false));
 });
 select("basis").addEventListener("change", renderDestination);
+html("gpu-setting").append(
+  createHelp(
+    "つなぎ目の映像を再エンコードするときだけ GPU を使います。利用できない場合は CPU で処理します。",
+    "GPU 支援の補足",
+  ),
+);
 const gpuReady = bindGpuPreference(
   input("use-gpu"),
   html("gpu-note"),
@@ -1108,16 +1159,26 @@ click("export", "動画を書き出しています…", async () => {
   if (state.assessment?.mode === "seams") {
     await gpuReady;
   }
+  const jobId = ++exportSequence;
   exportWriting = true;
+  // The disabled export button cannot regain focus when the prompt closes.
+  html("status").focus({ preventScroll: true });
+  gui.setStopAction(() => {
+    void invoke("cancel_export", { jobId }).catch((error: unknown) =>
+      status(errorMessage(error), true),
+    );
+  });
   let completed: ExportResult | null;
   try {
     completed = await invoke<ExportResult | null>("write_export", {
+      jobId,
       choices: selection(),
       basisId: Number(select("basis").value),
       name: input("filename").value,
       useGpu: input("use-gpu").checked,
     });
   } finally {
+    gui.setStopAction(undefined);
     exportWriting = false;
   }
   state.completed = completed;
@@ -1161,41 +1222,8 @@ player("output-video").addEventListener("playing", () => {
   state.outputPlayed = true;
   updateActions();
 });
-for (const id of ["left-video", "right-video", "output-video"]) {
-  player(id).addEventListener("error", () => {
-    status("プレビューを再生できませんでした。", true);
-    updateActions();
-  });
-}
 input("dialog-typed").addEventListener("input", () => {
   button("dialog-accept").disabled = input("dialog-typed").value !== "完全削除";
-});
-window.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || event.isComposing) {
-    return;
-  }
-  const target = interruptibleOperation();
-  if (!event.repeat) {
-    escapeTarget = target;
-  }
-  if (target !== null) {
-    event.preventDefault();
-  }
-});
-window.addEventListener("keyup", (event) => {
-  if (event.key !== "Escape") {
-    return;
-  }
-  const target = escapeTarget;
-  escapeTarget = null;
-  // Open after release so the key that opened the native dialog cannot dismiss it.
-  if (target !== null && target === interruptibleOperation()) {
-    event.preventDefault();
-    void showOperationDialog(target);
-  }
-});
-window.addEventListener("blur", () => {
-  escapeTarget = null;
 });
 required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) => {
   if (state.organizationAvailable && (event.currentTarget as HTMLDetailsElement).open) {
@@ -1206,19 +1234,6 @@ required("quarantine", HTMLDetailsElement).addEventListener("toggle", (event) =>
   }
 });
 
-void showAppVersion();
-const refreshUpdater = startUpdater(() => {
-  const phase = searchSnapshot?.phase;
-  return (
-    state.busy ||
-    searchControlsBlocked() ||
-    operationDialogOpen ||
-    state.group !== null ||
-    phase === "running" ||
-    phase === "pausing" ||
-    phase === "cancelling"
-  );
-});
 renderGroups();
 updateActions();
 void invoke<boolean>("organization_available").then(

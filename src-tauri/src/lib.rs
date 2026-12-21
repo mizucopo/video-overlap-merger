@@ -1,16 +1,11 @@
-#[cfg(target_os = "linux")]
-mod appimage;
 mod archive;
 mod media;
 mod merge;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod operation_dialog;
 mod scan;
 mod search;
 mod search_store;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod update_commands;
-pub mod update_policy;
+mod update_policy;
 
 use std::{
     collections::HashMap,
@@ -27,15 +22,12 @@ use std::{
 use archive::{Organization, QuarantinedItem};
 use media::Video;
 use merge::{Choice, ExportAssessment, ExportResult, Plan};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use operation_dialog::{Action, Operation};
 use scan::ScanResult;
 use search::{Search, Snapshot};
 use serde::Deserialize;
 use tauri::{AppHandle, Manager, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 use tempfile::TempDir;
-use update_policy::UpdateGate;
 
 #[derive(Default)]
 struct Session {
@@ -67,7 +59,10 @@ struct CompletedExport {
 }
 
 #[derive(Default)]
-struct ExportJob(AtomicU8);
+struct ExportJob {
+    id: u64,
+    phase: AtomicU8,
+}
 
 impl ExportJob {
     const RUNNING: u8 = 0;
@@ -75,11 +70,11 @@ impl ExportJob {
     const FINISHING: u8 = 2;
 
     fn is(&self, phase: u8) -> bool {
-        self.0.load(Ordering::Relaxed) == phase
+        self.phase.load(Ordering::Relaxed) == phase
     }
 
     fn finish_as(&self, phase: u8) -> bool {
-        self.0
+        self.phase
             .compare_exchange(Self::RUNNING, phase, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     }
@@ -101,9 +96,7 @@ where
     T: Send + 'static,
     F: FnOnce(&AppHandle, &mut Session) -> Result<T, String> + Send + 'static,
 {
-    let work = app.state::<UpdateGate>().begin_work()?;
     spawn_blocking(move || {
-        let _work = work;
         let state = app.state::<Mutex<Session>>();
         let mut session = state.lock().map_err(|error| error.to_string())?;
         operation(&app, &mut session)
@@ -123,9 +116,8 @@ fn directory(path: &Path) -> Result<PathBuf, String> {
 type SearchState = Result<Arc<Search>, String>;
 
 // The search can outlive its command or resume on a reconnected volume.
-fn spawn_search(search: Arc<Search>, run: search_store::Run, work: impl Send + 'static) {
+fn spawn_search(search: Arc<Search>, run: search_store::Run) {
     spawn_blocking(move || {
-        let _work = work;
         search.work(run);
     });
 }
@@ -177,11 +169,10 @@ async fn search_start(app: AppHandle, minimum: f64) -> Result<(), String> {
             || (search.folders(), None),
             |folders| (folders.paths, Some(folders.mounts)),
         );
-        let work = app.state::<UpdateGate>().begin_work()?;
         let run = search.start(&folders, minimum, mounts)?;
         session.folders = None;
         session.plan = None;
-        spawn_search(search, run, work);
+        spawn_search(search, run);
         Ok(())
     })
     .await
@@ -191,10 +182,9 @@ async fn search_start(app: AppHandle, minimum: f64) -> Result<(), String> {
 async fn search_resume(app: AppHandle) -> Result<(), String> {
     with_session(app, |app, session| {
         let search = get_search(app)?;
-        let work = app.state::<UpdateGate>().begin_work()?;
         let run = search.resume()?;
         session.plan = None;
-        spawn_search(search, run, work);
+        spawn_search(search, run);
         Ok(())
     })
     .await
@@ -202,65 +192,23 @@ async fn search_resume(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn search_pause(app: AppHandle) -> Result<(), String> {
-    let _work = app.state::<UpdateGate>().begin_work()?;
     get_search(&app)?.pause(None).map(|_| ())
 }
 
 #[tauri::command]
-async fn search_cancel(app: AppHandle) -> Result<(), String> {
-    let work = app.state::<UpdateGate>().begin_work()?;
-    spawn_blocking(move || {
-        let _work = work;
-        get_search(&app)?.cancel(None).map(|_| ())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+async fn search_cancel(app: AppHandle, search_attempt: Option<u64>) -> Result<(), String> {
+    spawn_blocking(move || get_search(&app)?.cancel(search_attempt).map(|_| ()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tauri::command]
-async fn show_operation_dialog(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    search_attempt: Option<u64>,
-) -> Result<bool, String> {
-    let work = app.state::<UpdateGate>().begin_work()?;
-    if let Some(attempt) = search_attempt {
-        let search = get_search(&app)?;
-        let active = Arc::clone(&search);
-        let action = operation_dialog::choose(
-            window,
-            Operation::Search,
-            move || active.is_running(attempt),
-            |_| true,
-        )
-        .await?;
-        return spawn_blocking(move || {
-            let _work = work;
-            match action {
-                Some(Action::Pause) => search.pause(Some(attempt)),
-                Some(Action::Cancel) => search.cancel(Some(attempt)),
-                None => Ok(false),
-            }
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+fn cancel_export(slot: tauri::State<'_, ExportSlot>, job_id: u64) -> Result<(), String> {
+    let active = slot.0.lock().map_err(|error| error.to_string())?;
+    if let Some(job) = active.as_ref().filter(|job| job.id == job_id) {
+        job.finish_as(ExportJob::CANCELLED);
     }
-
-    let slot = app.state::<ExportSlot>();
-    let job = slot.0.lock().map_err(|error| error.to_string())?.clone();
-    if let Some(job) = job {
-        let active = Arc::clone(&job);
-        let action = operation_dialog::choose(
-            window,
-            Operation::Export,
-            move || active.is(ExportJob::RUNNING),
-            move |action| matches!(action, Action::Cancel) && job.finish_as(ExportJob::CANCELLED),
-        )
-        .await?;
-        return Ok(action.is_some());
-    }
-    Ok(false)
+    Ok(())
 }
 
 #[tauri::command]
@@ -347,16 +295,8 @@ async fn reset_destination(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn gpu_available(app: AppHandle) -> bool {
-    let Ok(work) = app.state::<UpdateGate>().begin_work() else {
-        return false;
-    };
-    spawn_blocking(move || {
-        let _work = work;
-        merge::gpu_available()
-    })
-    .await
-    .unwrap_or(false)
+async fn gpu_available() -> bool {
+    spawn_blocking(merge::gpu_available).await.unwrap_or(false)
 }
 
 #[tauri::command]
@@ -413,6 +353,7 @@ fn output_name(name: &str) -> Result<&Path, String> {
 #[tauri::command]
 async fn write_export(
     app: AppHandle,
+    job_id: u64,
     choices: Vec<Choice>,
     basis_id: usize,
     name: String,
@@ -424,7 +365,10 @@ async fn write_export(
         if active.is_some() {
             return Err("書き出しはすでに実行中です。".into());
         }
-        Arc::clone(active.insert(Arc::new(ExportJob::default())))
+        Arc::clone(active.insert(Arc::new(ExportJob {
+            id: job_id,
+            ..Default::default()
+        })))
     };
     let result = with_session(app.clone(), move |app, session| {
         let staged = stage_export(
@@ -692,12 +636,8 @@ async fn delete_quarantine(app: AppHandle, id: String, confirmation: String) -> 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
-        .manage(UpdateGate::default())
-        .plugin(tauri_plugin_dialog::init());
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
-    builder
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
             // On Linux a desktop portal update can override the initial GTK theme.
             if matches!(event, tauri::WindowEvent::ThemeChanged(tauri::Theme::Dark)) {
@@ -717,15 +657,11 @@ pub fn run() {
                     let maintenance_interval = Duration::from_secs(5 * 60);
                     let mut next_maintenance = Instant::now();
                     loop {
-                        let gate = app.state::<UpdateGate>();
-                        if let Ok(work) = gate.begin_work()
-                            && let Some(run) = search.resume_if_connected()
-                        {
-                            spawn_search(Arc::clone(&search), run, work);
+                        if let Some(run) = search.resume_if_connected() {
+                            spawn_search(Arc::clone(&search), run);
                         }
                         let session = app.state::<Mutex<Session>>();
                         if Instant::now() >= next_maintenance
-                            && let Ok(_work) = gate.begin_work()
                             && let Ok(_idle) = session.try_lock()
                         {
                             if let Err(error) = search.maintain() {
@@ -741,22 +677,16 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            update_commands::should_offer_update,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::check_update,
             update_commands::skip_update,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             update_commands::download_update,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            update_commands::install_update,
             pick_folders,
             search_state,
             search_start,
             search_resume,
             search_pause,
             search_cancel,
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            show_operation_dialog,
+            cancel_export,
             prepare_plan,
             pick_destination,
             reset_destination,

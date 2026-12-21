@@ -3,8 +3,6 @@
 import "./update-dialog.css";
 
 export type UpdateDialogOptions = {
-  appName?: string;
-  macosLaunchApproval?: boolean;
   getLocale?: () => string;
   translate?: (message: string) => string;
   formatError?: (error: unknown) => string;
@@ -14,25 +12,17 @@ type UpdateDialog = UpdateDialogOptions & {
   currentVersion: string;
   version: string;
   isBusy: () => boolean;
-  onDismiss?: () => void;
+  onDismiss: () => void;
   onSkip: () => Promise<void>;
-  primaryLabel?: string;
-  onPrimary: (action: {
-    progress: (message: string) => void;
-    interrupted: () => boolean;
-  }) => Promise<"dismiss" | "closeOnly" | "restarting" | void>;
+  onDownload: () => Promise<string | null>;
 };
 
-// Keep the view independent of the plugin and of each application's update commands.
 export function createUpdateDialog(options: UpdateDialog): () => void {
   const dialog = document.createElement("dialog");
   dialog.id = "app-update-dialog";
   dialog.setAttribute("aria-labelledby", "tauri-updater-title");
   dialog.innerHTML = `
-    <header>
-      <p></p>
-      <button type="button">×</button>
-    </header>
+    <header></header>
     <section>
       <h2 id="tauri-updater-title"></h2>
       <dl>
@@ -43,14 +33,13 @@ export function createUpdateDialog(options: UpdateDialog): () => void {
       <p role="status"></p>
     </section>
     <footer>
-      <button type="button" class="app-update-skip"></button>
+      <button type="button" autofocus></button>
       <div>
-        <button type="button" autofocus></button>
+        <button type="button" class="app-update-skip"></button>
         <button type="button" class="app-update-primary"></button>
       </div>
     </footer>`;
 
-  const close = dialog.querySelector<HTMLButtonElement>("header button")!;
   const later = dialog.querySelector<HTMLButtonElement>("[autofocus]")!;
   const skip = dialog.querySelector<HTMLButtonElement>(".app-update-skip")!;
   const primary = dialog.querySelector<HTMLButtonElement>(".app-update-primary")!;
@@ -60,106 +49,101 @@ export function createUpdateDialog(options: UpdateDialog): () => void {
   dialog.querySelector("dl div:last-child dd")!.textContent = options.version;
 
   const t = options.translate ?? ((message: string) => message);
-  const needsApproval = options.macosLaunchApproval ?? navigator.platform.startsWith("Mac");
   let feedback = () => "";
-  let processing = false;
-  let interrupted = false;
-  let dismissed = false;
+  let state: "idle" | "skipping" | "downloading" | "saved" | "dismissed" = "idle";
 
   function render(locale: string): void {
     dialog.lang = locale;
-    dialog.querySelector("header p")!.textContent = t("アップデート");
-    close.setAttribute("aria-label", t("閉じる"));
+    dialog.querySelector("header")!.textContent = t("アップデート");
     dialog.querySelector("h2")!.textContent = t("新しいバージョンがあります");
     dialog.querySelector("dl div:first-child dt")!.textContent = t("現在のバージョン");
     dialog.querySelector("dl div:last-child dt")!.textContent = t("新しいバージョン");
     skip.textContent = t("このバージョンはスキップ");
-    later.textContent = t("あとで");
-    primary.textContent = t(options.primaryLabel ?? "更新して再起動");
-    if (needsApproval) {
-      notice.textContent = t(
-        "更新後に macOS が起動を止めた場合は、配布元を確認してから {appName} の起動を許可してください。",
-      ).replace("{appName}", () => options.appName ?? document.title);
-    }
-    renderFeedback();
-  }
-
-  function renderFeedback(): void {
-    notice.hidden = !needsApproval || status.dataset.error === "true";
+    later.textContent = t(
+      state === "downloading" ? "キャンセル" : state === "saved" ? "閉じる" : "あとで",
+    );
+    primary.textContent = t("ダウンロード");
+    primary.disabled = skip.disabled = state !== "idle";
+    later.disabled = state === "skipping";
+    notice.hidden = false;
+    notice.textContent = t(
+      "保存先とファイル名を選べます。展開とインストールは手動で行ってください。",
+    );
     status.textContent = feedback();
   }
 
-  function showFeedback(message: () => string, error = false): void {
-    feedback = message;
-    status.dataset.error = String(error);
-    renderFeedback();
-  }
-
   function dismiss(): void {
-    dismissed = true;
+    state = "dismissed";
     dialog.close();
     dialog.remove();
-    options.onDismiss?.();
+    options.onDismiss();
   }
 
   function defer(): void {
-    if (dialog.open && !processing) dismiss();
+    if (dialog.open && state !== "skipping") dismiss();
   }
 
+  // Blurring a button or disabling all actions can leave Escape targeting the body.
+  dialog.addEventListener("focusout", (event) => {
+    if (dialog.open && !event.relatedTarget && document.hasFocus()) {
+      dialog.focus({ preventScroll: true });
+    }
+  });
+  // Native Escape can send non-cancelable cancel events to multiple startup dialogs.
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.stopPropagation();
+    event.preventDefault();
+    if (!event.isComposing && event.keyCode !== 229 && !event.repeat) defer();
+  });
   dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
     defer();
   });
-  close.addEventListener("click", defer);
   later.addEventListener("click", defer);
 
   async function run(action: HTMLButtonElement): Promise<void> {
     if (!dialog.open || action.disabled || options.isBusy()) return;
-    processing = true;
-    interrupted = false;
-    for (const button of dialog.querySelectorAll("button")) button.disabled = true;
-    showFeedback(() => "");
+    state = action === skip ? "skipping" : "downloading";
+    feedback = action === skip ? () => "" : () => t("ダウンロード中…");
+    status.dataset.error = "false";
+    render(dialog.lang);
     try {
       if (action === skip) {
         await options.onSkip();
         dismiss();
         return;
       }
-      const result = await options.onPrimary({
-        progress: (message) => showFeedback(() => t(message)),
-        interrupted: () => interrupted || options.isBusy(),
-      });
-      if (result === "dismiss") {
-        dismiss();
-        return;
-      }
-      if (result === "restarting") return;
-      if (result === "closeOnly") {
-        processing = false;
-        later.disabled = false;
-        close.disabled = false;
-        later.focus();
-        return;
+      later.focus();
+      const path = await options.onDownload();
+      if (!dialog.isConnected) return;
+      if (path === null) {
+        state = "idle";
+        feedback = () => "";
+      } else {
+        state = "saved";
+        feedback = () => t("ZIP を保存しました。{path}").replace("{path}", () => path);
       }
     } catch (error) {
-      showFeedback(() => {
+      if (!dialog.isConnected) return;
+      state = "idle";
+      status.dataset.error = "true";
+      feedback = () => {
         if (action === skip) return t("スキップするバージョンを保存できませんでした。");
         if (options.formatError) return options.formatError(error);
-        return typeof error === "string" ? error : t("アップデートを適用できませんでした。");
-      }, true);
+        return t(typeof error === "string" ? error : "ダウンロードできませんでした。");
+      };
     }
-    processing = false;
-    for (const button of dialog.querySelectorAll("button")) button.disabled = false;
-    if (dialog.open) action.focus();
+    render(dialog.lang);
+    if (dialog.open) (state === "saved" ? later : action).focus();
   }
 
   skip.addEventListener("click", () => void run(skip));
   primary.addEventListener("click", () => void run(primary));
 
   function refresh(): void {
-    if (dismissed) return;
+    if (state === "dismissed") return;
     if (options.isBusy()) {
-      interrupted = true;
       if (dialog.open) dialog.close();
       return;
     }

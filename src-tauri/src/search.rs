@@ -261,10 +261,6 @@ impl Search {
         self.resume_run(&mut state)
     }
 
-    pub(crate) fn is_running(&self, attempt: u64) -> bool {
-        self.state().running_attempt() == Some(attempt)
-    }
-
     pub(crate) fn pause(&self, attempt: Option<u64>) -> Result<bool, String> {
         let mut state = self.state();
         if attempt.is_some() && attempt != state.running_attempt() {
@@ -836,7 +832,7 @@ mod tests {
         assert_ne!(second, first);
         assert!(!search.cancel(Some(first)).unwrap());
         assert!(!search.pause(Some(first)).unwrap());
-        assert!(search.is_running(second));
+        assert_eq!(search.snapshot(None).unwrap().running_attempt, Some(second));
         search.work(resumed);
 
         assert!(!search.cancel(Some(second)).unwrap());

@@ -2,12 +2,14 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 
-const invoke = vi.hoisted(() => vi.fn<(command: string) => Promise<unknown>>());
+import { escape } from "./helpers/dialog.js";
+
+const invoke = vi.hoisted(() => vi.fn<(command: string, args?: unknown) => Promise<unknown>>());
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.0.0" }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 
 afterEach(() => {
+  window.dispatchEvent(new Event("pagehide"));
   localStorage.clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -28,7 +30,11 @@ const fallback = `${cpu}に切り替えました。この映像の色設定は G
 const displayedEncoder = () =>
   document.querySelector("#completed:not([hidden]) #export-encoder:not([hidden])")?.textContent;
 
-async function prepareSeams(probe: Promise<boolean>, encoder: string) {
+async function prepareSeams(
+  probe: Promise<boolean>,
+  encoder: string,
+  pendingExport?: Promise<null>,
+) {
   const result = { path: "/Movies/merged.mkv", mode: "seams", duration: 15, encoder };
   vi.useFakeTimers();
   const page = readFileSync("index.html", "utf8");
@@ -56,7 +62,7 @@ async function prepareSeams(probe: Promise<boolean>, encoder: string) {
       case "assess_export":
         return { mode: "seams", reason: "" };
       case "write_export":
-        return result;
+        return pendingExport ?? result;
       default:
         return false;
     }
@@ -109,4 +115,50 @@ it("shows the CPU fallback reason without turning off GPU support, then respects
   expect(invoke).toHaveBeenCalledWith("write_export", expect.objectContaining({ useGpu: false }));
   expect(displayedEncoder()).toBe(cpu);
   expect(localStorage.getItem("useGpu")).toBe("false");
+});
+
+it("keeps exporting on Escape and only cancels the current write on explicit confirmation", async () => {
+  let finish!: (result: null) => void;
+  const pending = new Promise<null>((resolve) => {
+    finish = resolve;
+  });
+  await prepareSeams(Promise.resolve(true), cpu, pending);
+  await click("#export");
+  escape();
+  const actions = () => document.querySelectorAll("dialog[open] button");
+  expect([...actions()].map((action) => action.textContent)).toEqual(["キャンセル", "中止"]);
+  escape();
+  expect(actions()).toHaveLength(0);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "cancel_export")).toBe(false);
+  escape();
+  await click("dialog[open] .gui-danger");
+  const write = invoke.mock.calls.find(([cmd]) => cmd === "write_export")?.[1] as { jobId: number };
+  expect(invoke).toHaveBeenCalledWith("cancel_export", { jobId: write.jobId });
+  finish(null);
+  await vi.advanceTimersByTimeAsync(0);
+  escape();
+  expect(actions()).toHaveLength(0);
+  expect(document.getElementById("status")?.textContent).toContain("書き出しを中止しました");
+});
+
+it("enables only a loaded preview's volume controls and resets them on failure", async () => {
+  await prepareSeams(Promise.resolve(true), cpu);
+  const media = document.querySelector<HTMLVideoElement>("#left-video")!;
+  const slider = document.querySelector<HTMLInputElement>("#left-video + .gui-volume input")!;
+  const mute = "#left-video + .gui-volume button";
+  expect(slider.disabled).toBe(true);
+  media.dispatchEvent(new Event("loadedmetadata"));
+  expect(slider.disabled).toBe(false);
+  slider.value = "37";
+  slider.dispatchEvent(new Event("input"));
+  await click(mute);
+  expect(media.muted).toBe(true);
+  expect(media.volume).toBe(0.37);
+  expect(slider.value).toBe("0");
+  await click(mute);
+  expect(slider.value).toBe("37");
+  expect(document.querySelector<HTMLVideoElement>("#right-video")?.volume).toBe(1);
+  media.dispatchEvent(new Event("error"));
+  expect(slider.disabled).toBe(true);
+  expect(document.querySelector<HTMLButtonElement>(mute)?.disabled).toBe(true);
 });
