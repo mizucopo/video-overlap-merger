@@ -40,20 +40,24 @@ sudo apt update
 sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 ffmpeg libfuse2
 ```
 
-[GitHub Releases](https://github.com/mizucopo/video-overlap-merger/releases) の Assets から `video-overlap-merger-<バージョン>-linux-x86_64.AppImage` を、書き込み可能なフォルダに `video-overlap-merger.AppImage` として保存します。保存先で実行権限を付けて起動します。FFmpeg と ffprobe は `PATH` から探します。
+[最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest) の Assets から `video-overlap-merger-<バージョン>-linux-x86_64.zip` をダウンロードして展開します。中の AppImage を `video-overlap-merger.AppImage` に改名し、展開先で実行権限を付けて起動します。FFmpeg と ffprobe は `PATH` から探します。
 
 ```sh
 chmod +x video-overlap-merger.AppImage
 ./video-overlap-merger.AppImage
 ```
 
-以前の Linux 版は gstreamer1.0-plugins-good と gstreamer1.0-libav をインストールし、ZIP を展開して `./video-overlap-merger` を実行します。
+### アプリの更新
 
-### アプリ内更新
+**旧 macOS・Linux 版では、新しい配布方式のリリースを検出できません。** 初回は次の手順で手動更新してください。Homebrew で導入した場合は、引き続き `brew upgrade --cask video-overlap-merger` で更新できます。
 
-起動中のバージョンはメイン画面の右下で確認できます。オフラインでも表示されます。
+1. [最新リリース](https://github.com/mizucopo/video-overlap-merger/releases/latest) の Assets から、上記の手順でお使いの OS と CPU に合う ZIP を選びます。Source code には実行ファイルが含まれません。
+2. ZIP を新しいフォルダに展開し、作業を保存して旧版を終了します。macOS は `.app`、Windows は `.exe`、Linux は実行権限を付けた `.AppImage` を起動します。
+3. メイン画面の右下でバージョンを確認し、設定が引き継がれていることを確かめます。
 
-Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい安定版を確認します。「更新して再起動」を選ぶと署名を確認して適用します。「あとで」を選ぶと次回起動時に再確認し、「このバージョンはスキップ」を選ぶと次の新版まで通知を止めます。Windows 版とアプリ内更新に未対応の旧版は GitHub Releases から手動で入れ替えてください。
+以降はすべての OS で、起動時に新しい安定版を確認します。「あとで」を選ぶと次回起動時に再確認し、「このバージョンはスキップ」を選ぶとその版の通知を止めます。右下のバージョンをクリックすると、スキップした版も含めて手動で確認できます。バージョンは検索中やオフラインでも表示されます。
+
+更新画面の「ダウンロード」で ZIP の保存先を選びます。保存後は上記の手順 2・3 に従って手動で切り替えてください。アプリの入れ替えや再起動は自動では行いません。[更新画面の操作](docs/tauri-updater.md)
 
 ## macOS での開発・起動
 
@@ -65,7 +69,13 @@ npm ci
 npm run tauri -- dev
 ```
 
-ローカルで macOS 用のアプリを作るには `npm run tauri -- build --bundles app` を実行します。開発時の品質チェックは `npm run check` です。
+ローカルで macOS 用のアプリを作るには `npm run tauri -- build --bundles app` を実行します。品質チェックはリポジトリのルートで実行します。
+
+```sh
+npm run check
+npm run test:coverage
+python3 .github/scripts/check-credential-contract.py
+```
 
 ### アプリアイコンの再生成
 
@@ -80,11 +90,13 @@ npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
 
 ## 使い方
 
-1. 本体・外付け・マウント済み NAS からフォルダを選択します。検索は選択フォルダとそのサブフォルダが対象です。「最短重複時間」は初期値 60 秒で、直接変更できます。短い完全一致も候補になります。
+1. 本体・外付け・マウント済み NAS からフォルダを選択し、右上の「検索」を押します。検索は選択フォルダとそのサブフォルダが対象です。「最短重複時間」は初期値 60 秒で、直接変更できます。短い完全一致も候補になります。
 2. 候補を選び、比較プレビューとタイムラインで一致区間を確認します。プレビューは指定位置から最大 30 秒ずつ読み込めます。一致していない候補は「この一致区間を結合に使う」を外します。順序が曖昧なら並べ替えて確定します。
 3. タイムラインで区間を選ぶと、映像と音声のソースをそれぞれ指定できます。映像は解像度とビットレートをもとに推奨します。音声の差がある区間は聴き比べ、すべての対象区間で音声を選びます。
 4. 基準動画、保存先、ファイル名を確認し、「方式を確認」を実行します。既定の保存先は基準動画のフォルダです。出力は Matroska（`.mkv`）です。再エンコードなしを優先し、一部の H.264 ではつなぎ目だけ再エンコードします。映像・音声の形式や切断位置の組み合わせによって全編の再エンコードが必要な場合は理由を表示して保留します。既存ファイルは上書きしません。
 5. macOS では、書き出した結果を再生し、「プレビューを確認した」を押すと元動画を 1 本ずつゴミ箱に移せます。NAS でゴミ箱が使えない場合は、同じ共有内への退避を別途確認します。「退避済み動画」から復元でき、完全削除には専用の確認操作が必要です。
+
+比較プレビューの左右と書き出し結果は、それぞれスピーカーボタンでミュートし、スライダーで音量を調整できます。元動画や書き出す音声の音量は変わりません。
 
 ### 書き出しで GPU を使う
 
@@ -98,9 +110,11 @@ macOS では VideoToolbox、Windows では NVENC、Linux では NVENC または 
 
 画面下部のステータスバーでフォルダ走査、動画解析、重複比較の進み具合を確認できます。見つかった候補は検索中もプレビューできます。結合と元動画の整理は検索完了後に行えます。
 
-「一時停止」で進捗を保存し、「再開」から続けられます。アプリを開き直すと途中経過または前回の完了結果が表示され、検索は手動で開始できます。「中止」を確定すると今回の途中経過を破棄し、前回の完了結果があれば表示に戻ります。「再検索」ではフォルダを確認し、変更されていない解析と比較を再利用します。
+進捗行の右端にある「一時停止」で進捗を保存し、「再開」から続けられます。アプリを開き直すと途中経過または前回の完了結果が表示されます。完了後も右上の「検索」から次の検索を開始できます。変更のない動画の解析結果と比較結果は再利用します。
 
-検索中に Esc を押すと「一時停止」か「中止」を選べます。書き出し中は Esc から「中止」を選べます。ダイアログを Esc、×、または「キャンセル」で閉じると処理が続きます。書き出しを中止した場合は元動画と既存ファイルを保持します。
+検索中に Esc を押すか、進捗行の「中止」を押すと、同じ確認画面が開きます。Esc または「キャンセル」で閉じると検索は続きます。「検索を中止」を選んだ場合だけ今回の途中結果を破棄し、前回の完了結果があれば表示に戻ります。
+
+書き出し中は Esc で確認画面が開きます。「中止」を選んだ場合だけ書き出しを中止します。元動画と既存ファイルは保持します。
 
 検索データは端末内の SQLite に保存します。macOS では `~/Library/Application Support/dev.mizu.video-overlap-merger/`、Windows では `%LOCALAPPDATA%\dev.mizu.video-overlap-merger\`、Linux では `$XDG_DATA_HOME/dev.mizu.video-overlap-merger/`（既定は `~/.local/share/dev.mizu.video-overlap-merger/`）にあります。保存済みの結果や再開に必要なデータを保持しながら、使われなくなったデータを約 1 週間ごとに整理します。
 

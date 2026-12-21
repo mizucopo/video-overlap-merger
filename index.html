@@ -7,8 +7,8 @@
     <title>Video Overlap Merger</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
-  <body>
-    <header class="toolbar">
+  <body class="gui-main">
+    <header id="toolbar" class="toolbar gui-header">
       <form id="search-form" class="search-form">
         <button id="choose-folders" type="button">フォルダを選択</button>
         <span id="folder-label" class="folder-label">未選択</span>
@@ -110,19 +110,18 @@
               />
             </label>
             <div>
-              <label
-                class="gpu-toggle"
-                title="つなぎ目の映像を再エンコードするときだけ GPU を使います。利用できない場合は CPU で処理します。"
-              >
-                <input
-                  id="use-gpu"
-                  type="checkbox"
-                  autocomplete="off"
-                  aria-describedby="gpu-note"
-                  disabled
-                />
-                GPU支援を使う
-              </label>
+              <div id="gpu-setting" class="gui-label">
+                <label class="gpu-toggle">
+                  <input
+                    id="use-gpu"
+                    type="checkbox"
+                    autocomplete="off"
+                    aria-describedby="gpu-note"
+                    disabled
+                  />
+                  GPU支援を使う
+                </label>
+              </div>
               <small id="gpu-note" class="muted" role="status"></small>
             </div>
             <div class="assessment" id="assessment" aria-live="polite">
@@ -213,28 +212,34 @@
           <button id="pause-search" type="button" hidden>一時停止</button>
           <button id="resume-search" class="primary" type="button" hidden>再開</button>
           <button id="cancel-search" type="button" hidden>中止</button>
-          <button id="repeat-search" type="submit" form="search-form" hidden>再検索</button>
         </div>
       </section>
-      <span id="status" role="status">保存した検索を確認中…</span>
+      <span id="status" role="status" tabindex="-1">保存した検索を確認中…</span>
       <details id="warnings" hidden>
         <summary>検索時の警告</summary>
         <ul id="warning-list"></ul>
       </details>
-      <small id="app-version"></small>
     </footer>
 
-    <dialog id="confirm-dialog" aria-labelledby="dialog-title">
-      <form method="dialog" id="dialog-form">
-        <h2 id="dialog-title"></h2>
-        <p id="dialog-message"></p>
-        <label id="dialog-typed-label" class="field" hidden
-          >確認欄に「完全削除」と入力 <input id="dialog-typed" type="text" autocomplete="off"
-        /></label>
-        <div class="button-row">
-          <button value="cancel" autofocus>キャンセル</button>
-          <button id="dialog-accept" value="confirm">確定</button>
-        </div>
+    <dialog
+      class="gui-dialog gui-confirm"
+      id="delete-dialog"
+      aria-labelledby="dialog-title"
+      aria-describedby="dialog-message"
+    >
+      <form method="dialog">
+        <h2 id="dialog-title" class="gui-heading">退避済みの動画を完全削除</h2>
+        <p id="dialog-message" class="gui-message"></p>
+        <label class="field"
+          >確認欄に「完全削除」と入力
+          <input id="dialog-typed" type="text" autocomplete="off" />
+        </label>
+        <footer class="gui-actions">
+          <button class="gui-button" value="cancel" autofocus>キャンセル</button>
+          <button class="gui-button gui-danger" id="dialog-accept" value="confirm" disabled>
+            完全削除
+          </button>
+        </footer>
       </form>
     </dialog>
   </body>
