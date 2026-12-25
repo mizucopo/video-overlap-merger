@@ -28,13 +28,6 @@
       }
     }
   },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFNTUyMzY4RkRFMTIyNDUKUldSRkl1SDlhQ05WL3JvemtOamR0c25uWWZzYTROd1h0TG1GNU0yUnMvZWJiNmwyTzY4TlcvbHcK",
-      "endpoints": [],
-      "requireSignedVersion": true
-    }
-  },
   "bundle": {
     "active": true,
     "linux": {

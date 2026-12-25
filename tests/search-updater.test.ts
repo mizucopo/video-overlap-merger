@@ -163,3 +163,41 @@ it("reuses the header search button after completion and blocks duplicate starts
   await vi.advanceTimersByTimeAsync(0);
   expect(calls("search_start")).toHaveLength(2);
 });
+
+it.each([null, new Error("offline")])(
+  "defers the manual notice until a search finishes (%s)",
+  async (result) => {
+    const search = await openApp("idle");
+    let respond!: () => void;
+    invoke.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          respond = () => (result instanceof Error ? reject(result) : resolve(result));
+        }),
+    );
+    button(".gui-version button").click();
+    button("#search").click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.getElementById("search-status")?.dataset.phase).toBe("running");
+    escape();
+    const prompt = document.querySelector(".gui-confirm[open]")!;
+    expect(document.activeElement).toBe(prompt.querySelector("button"));
+    respond();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector("dialog[open]")).toBe(prompt);
+    expect(document.querySelector(".gui-notice[open]")).toBeNull();
+    expect(document.activeElement).toBe(prompt.querySelector("button"));
+    search.phase = "complete";
+    await vi.advanceTimersByTimeAsync(1200);
+    const notice = document.querySelector(".gui-notice[open]")!;
+    expect(notice.textContent).toContain(
+      result instanceof Error ? "バージョンを確認できませんでした" : "最新版を使用しています",
+    );
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(document.activeElement).toBe(notice.querySelector("button"));
+    button(".gui-notice[open] button").click();
+    await vi.advanceTimersByTimeAsync(350);
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(calls("check_update")).toHaveLength(2);
+  },
+);
