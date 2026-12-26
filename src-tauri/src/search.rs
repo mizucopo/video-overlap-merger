@@ -516,7 +516,9 @@ fn process(
     mut publish: impl FnMut(&Run, Option<ScanResult>),
 ) -> Result<(), Failure> {
     check_stop(stopped)?;
-    media::check_tools()?;
+    let tools = media::check_tools_for_search(stopped);
+    check_stop(stopped)?;
+    tools?;
 
     let mut walking = run.clone();
     walking.stage = Stage::Walking;
@@ -812,6 +814,20 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn stopping_during_tool_checks_interrupts_before_walking() {
+        let fixture = tempfile::tempdir().unwrap();
+        let store = Store::open(&fixture.path().join("search.sqlite3")).unwrap();
+        let mut run = store
+            .start(&[fixture.path().into()], 1.0, None, BTreeMap::new())
+            .unwrap();
+        let started = Cell::new(false);
+        let result = process(&store, &mut run, &|| started.replace(true), |_, _| {
+            panic!("search started walking after a stop request")
+        });
+        assert!(matches!(result, Err(Failure::Interrupted)));
+    }
 
     #[test]
     fn a_dialog_can_only_stop_the_search_attempt_it_opened_for() {
