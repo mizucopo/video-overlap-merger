@@ -1,6 +1,6 @@
 {
   "name": "video-overlap-merger",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Video Overlap Merger",
   "private": true,
   "type": "module",
