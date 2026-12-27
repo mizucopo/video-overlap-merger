@@ -4,7 +4,7 @@ use std::{
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::OnceLock,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -135,22 +135,55 @@ pub(crate) fn input_options(command: &mut Command) -> &mut Command {
     ])
 }
 
+const TOOL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
 pub(crate) fn check_tools() -> Result<(), String> {
-    for (name, mut command) in [("ffmpeg", ffmpeg()), ("ffprobe", ffprobe())] {
-        if !command
-            .arg("-version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            let instructions = if cfg!(target_os = "macos") {
-                "Homebrew で brew install ffmpeg を実行してください。"
-            } else {
-                "FFmpeg と ffprobe をインストールし、PATH に追加してください。"
-            };
-            return Err(format!("{name} を起動できません。{instructions}"));
-        }
+    check_tools_for_search(&|| false)
+}
+
+pub(crate) fn check_tools_for_search(stopped: &dyn Fn() -> bool) -> Result<(), String> {
+    check_tool("ffmpeg", ffmpeg(), stopped)?;
+    check_tool("ffprobe", ffprobe(), stopped)
+}
+
+fn check_tool(name: &str, mut command: Command, stopped: &dyn Fn() -> bool) -> Result<(), String> {
+    let interrupted = || format!("{name} の起動確認を中断しました。");
+    if stopped() {
+        return Err(interrupted());
     }
-    Ok(())
+    let missing = || {
+        let instructions = if cfg!(target_os = "macos") {
+            "Homebrew で brew install ffmpeg を実行してください。"
+        } else {
+            "FFmpeg と ffprobe をインストールし、PATH に追加してください。"
+        };
+        format!("{name} が見つかりません。{instructions}")
+    };
+    // Windows PATH lookup returns an empty program when no absolute match exists.
+    if command.get_program().is_empty() {
+        return Err(missing());
+    }
+    let mut child = command
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => missing(),
+            _ => format!("{name} を起動できません。{error}"),
+        })?;
+    let deadline = Instant::now() + TOOL_CHECK_TIMEOUT;
+    match wait_interruptible_until(&mut child, stopped, Some(deadline)) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{name} の起動確認に失敗しました（{status}）。")),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(interrupted()),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Err(format!(
+            "{name} の起動確認が{}秒でタイムアウトしました。",
+            TOOL_CHECK_TIMEOUT.as_secs()
+        )),
+        Err(error) => Err(format!("{name} の終了を確認できません。{error}")),
+    }
 }
 
 fn best_stream<'a>(streams: &'a [Stream], kind: &str) -> Option<&'a Stream> {
@@ -184,6 +217,14 @@ pub(crate) fn wait_interruptible(
     child: &mut Child,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<ExitStatus> {
+    wait_interruptible_until(child, stopped, None)
+}
+
+fn wait_interruptible_until(
+    child: &mut Child,
+    stopped: &dyn Fn() -> bool,
+    deadline: Option<Instant>,
+) -> io::Result<ExitStatus> {
     let result = loop {
         if stopped() {
             break Err(io::Error::new(
@@ -192,6 +233,9 @@ pub(crate) fn wait_interruptible(
             ));
         }
         match child.try_wait() {
+            Ok(None) if deadline.is_some_and(|limit| Instant::now() >= limit) => {
+                break Err(io::ErrorKind::TimedOut.into());
+            }
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             result => break result.map(|status| status.expect("child exited")),
         }
@@ -367,6 +411,9 @@ pub(crate) fn preview(
         .verify(&video.path)
         .map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tool_checks;
 
 #[cfg(test)]
 #[test]
